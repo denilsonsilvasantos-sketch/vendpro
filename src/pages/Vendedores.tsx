@@ -119,13 +119,21 @@ export default function Vendedores({ companyId }: { companyId: string | null }) 
                     )}
                   </td>
                   <td className="p-3 hidden lg:table-cell">
-                    {seller.marcas_bloqueadas && seller.marcas_bloqueadas.length > 0 ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[9px] font-black bg-rose-50 text-rose-500 border border-rose-100">
-                        <Ban size={9} strokeWidth={3} /> {seller.marcas_bloqueadas.length} marca{seller.marcas_bloqueadas.length > 1 ? 's' : ''}
-                      </span>
-                    ) : (
-                      <span className="text-slate-300 text-[10px]">Todas</span>
-                    )}
+                    <div className="flex flex-col gap-1 items-start">
+                      {seller.marcas_bloqueadas && seller.marcas_bloqueadas.length > 0 ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-black bg-rose-50 text-rose-500 border border-rose-100">
+                          <Ban size={9} strokeWidth={3} /> {seller.marcas_bloqueadas.length} marca{seller.marcas_bloqueadas.length > 1 ? 's' : ''}
+                        </span>
+                      ) : null}
+                      {seller.skus_bloqueados && seller.skus_bloqueados.length > 0 ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-black bg-amber-50 text-amber-600 border border-amber-100">
+                          <Ban size={9} strokeWidth={3} /> {seller.skus_bloqueados.length} SKU{seller.skus_bloqueados.length > 1 ? 's' : ''}
+                        </span>
+                      ) : null}
+                      {(!seller.marcas_bloqueadas || seller.marcas_bloqueadas.length === 0) && (!seller.skus_bloqueados || seller.skus_bloqueados.length === 0) && (
+                        <span className="text-slate-300 text-[10px]">Sem restrições</span>
+                      )}
+                    </div>
                   </td>
                   <td className="p-3">
                     <span className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[9px] font-black uppercase ${seller.ativo ? 'bg-emerald-50 text-emerald-600 border border-emerald-100' : 'bg-slate-50 text-slate-400 border border-slate-100'}`}>

@@ -189,7 +189,11 @@ export async function validateCustomerLogin(cnpj: string, password?: string) {
 
   return { 
     success: true, 
-    customer: data,
+    customer: {
+      ...data,
+      vendedor_marcas_bloqueadas: sellerRes.data?.marcas_bloqueadas || data.vendedor_marcas_bloqueadas || [],
+      vendedor_skus_bloqueados: sellerRes.data?.skus_bloqueados || data.vendedor_skus_bloqueados || [],
+    },
     seller: sellerRes.data,
     company: companyRes.data
   };
@@ -200,6 +204,21 @@ export async function createCustomer(companyId: string, customerData: any) {
   
   // Clean CNPJ
   const cleanCnpj = customerData.cnpj ? customerData.cnpj.replace(/\D/g, '') : '';
+
+  // Ensure seller restrictions are filled if seller_id is present
+  let marcasBloqueadas = customerData.vendedor_marcas_bloqueadas;
+  let skusBloqueados = customerData.vendedor_skus_bloqueados;
+  if ((!marcasBloqueadas || marcasBloqueadas.length === 0 || !skusBloqueados || skusBloqueados.length === 0) && customerData.seller_id) {
+    try {
+      const { data: sData } = await supabase.from('sellers').select('marcas_bloqueadas, skus_bloqueados').eq('id', customerData.seller_id).maybeSingle();
+      if (sData) {
+        if (!marcasBloqueadas || marcasBloqueadas.length === 0) marcasBloqueadas = sData.marcas_bloqueadas || [];
+        if (!skusBloqueados || skusBloqueados.length === 0) skusBloqueados = sData.skus_bloqueados || [];
+      }
+    } catch (e) {
+      console.warn('Erro ao buscar restrições do vendedor na criação de cliente:', e);
+    }
+  }
 
   // Auto-generate access code if not provided
   let codigo_acesso = customerData.codigo_acesso;
@@ -224,8 +243,8 @@ export async function createCustomer(companyId: string, customerData: any) {
       company_id: companyId,
       codigo_acesso: currentCode,
       ativo: true,
-      vendedor_marcas_bloqueadas: customerData.vendedor_marcas_bloqueadas || [],
-      vendedor_skus_bloqueados: customerData.vendedor_skus_bloqueados || [],
+      vendedor_marcas_bloqueadas: marcasBloqueadas || [],
+      vendedor_skus_bloqueados: skusBloqueados || [],
       responsavel: customerData.nome || '', // Preenche responsavel com o mesmo valor de nome
     };
 

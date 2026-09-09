@@ -274,7 +274,7 @@ export default function ActiveCartsModal({
                                   </div>
                                   <div className="text-right shrink-0 font-mono font-bold text-slate-700">
                                     <span className="text-slate-400 mr-2">{item.quantity}x</span>
-                                    <span>R$ {(item.preco || item.preco_promocional || 0).toFixed(2)}</span>
+                                    <span>R$ {(((item as any).preco || item.preco_unitario || item.preco_box || 0) as number).toFixed(2)}</span>
                                   </div>
                                 </div>
                               ))

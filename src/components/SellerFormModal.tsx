@@ -20,10 +20,11 @@ export default function SellerFormModal({ onClose, onSave, seller, companyId }: 
     comissao: 0,
   });
   const [brands, setBrands] = useState<Brand[]>([]);
-  const [blockedBrands, setBlockedBrands] = useState<string[]>([]);
-  const [blockedSkus, setBlockedSkus] = useState<string[]>([]);
+  const [blockedBrands, setBlockedBrands] = useState<string[]>(seller?.marcas_bloqueadas || []);
+  const [blockedSkus, setBlockedSkus] = useState<string[]>(seller?.skus_bloqueados || []);
   const [newSku, setNewSku] = useState('');
-  const [comissaoPorMarca, setComissaoPorMarca] = useState<Record<string, number>>({});
+  const [skuSearchFilter, setSkuSearchFilter] = useState('');
+  const [comissaoPorMarca, setComissaoPorMarca] = useState<Record<string, number>>(seller?.comissao_por_marca || {});
   const [loading, setLoading] = useState(false);
   const [loadingBrands, setLoadingBrands] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
@@ -38,11 +39,6 @@ export default function SellerFormModal({ onClose, onSave, seller, companyId }: 
         const { data, error } = await supabase.from('brands').select('*').eq('company_id', companyId).order('name');
         if (error) throw error;
         setBrands(data || []);
-        if (seller?.id) {
-          setBlockedBrands(seller.marcas_bloqueadas || []);
-          setBlockedSkus(seller.skus_bloqueados || []);
-          setComissaoPorMarca(seller.comissao_por_marca || {});
-        }
       } catch (error: any) {
         console.error('Erro ao buscar marcas:', error);
       } finally {
@@ -50,12 +46,31 @@ export default function SellerFormModal({ onClose, onSave, seller, companyId }: 
       }
     }
     fetchBrands();
-  }, [companyId, seller?.id]);
+  }, [companyId]);
 
   const toggleBrand = (brandId: string) => {
     setBlockedBrands(prev =>
       prev.includes(brandId) ? prev.filter(id => id !== brandId) : [...prev, brandId]
     );
+  };
+
+  const handleAddSkus = (rawInput?: string) => {
+    const textToProcess = (rawInput !== undefined ? rawInput : newSku).trim();
+    if (!textToProcess) return;
+
+    const tokens = textToProcess
+      .split(/[\s,;\n\r\t]+/)
+      .map(s => s.trim().toUpperCase())
+      .filter(Boolean);
+
+    if (tokens.length === 0) return;
+
+    setBlockedSkus(prev => {
+      const existingUpper = new Set(prev.map(s => s.trim().toUpperCase()));
+      const toAdd = tokens.filter(t => !existingUpper.has(t));
+      return [...prev, ...toAdd];
+    });
+    setNewSku('');
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -70,6 +85,22 @@ export default function SellerFormModal({ onClose, onSave, seller, companyId }: 
       return;
     }
 
+    // Auto-parse anything left in newSku input
+    let finalBlockedSkus = [...blockedSkus];
+    if (newSku.trim()) {
+      const pendingTokens = newSku
+        .split(/[\s,;\n\r\t]+/)
+        .map(s => s.trim().toUpperCase())
+        .filter(Boolean);
+      const existingUpper = new Set(finalBlockedSkus.map(s => s.trim().toUpperCase()));
+      pendingTokens.forEach(t => {
+        if (!existingUpper.has(t)) {
+          finalBlockedSkus.push(t);
+          existingUpper.add(t);
+        }
+      });
+    }
+
     setLoading(true);
     try {
       const dataToSave: any = {
@@ -81,7 +112,7 @@ export default function SellerFormModal({ onClose, onSave, seller, companyId }: 
         ativo: formData.ativo,
         company_id: companyId,
         marcas_bloqueadas: blockedBrands,
-        skus_bloqueados: blockedSkus,
+        skus_bloqueados: finalBlockedSkus,
         comissao: formData.comissao || 0,
         comissao_por_marca: comissaoPorMarca,
       };
@@ -100,6 +131,20 @@ export default function SellerFormModal({ onClose, onSave, seller, companyId }: 
           }
           throw error;
         }
+
+        // Sincronizar clientes vinculados a este vendedor
+        try {
+          await supabase
+            .from('customers')
+            .update({
+              vendedor_marcas_bloqueadas: blockedBrands,
+              vendedor_skus_bloqueados: finalBlockedSkus,
+            })
+            .eq('seller_id', seller.id);
+        } catch (syncErr) {
+          console.warn('Aviso ao sincronizar restrições com clientes:', syncErr);
+        }
+
         onSave();
         onClose();
       } else {
@@ -263,54 +308,80 @@ export default function SellerFormModal({ onClose, onSave, seller, companyId }: 
             </div>
 
             <div className="space-y-3 pt-1">
-              <div>
-                <label className="text-xs font-bold text-slate-500 uppercase flex items-center gap-2">
-                  <Ban size={14} className="text-rose-400" />
-                  <span>Restringir por SKU</span>
-                </label>
-                <p className="text-[10px] text-slate-400 mt-1">Adicione SKUs específicos que este vendedor <span className="text-rose-500">NÃO</span> pode vender.</p>
+              <div className="flex items-center justify-between">
+                <div>
+                  <label className="text-xs font-bold text-slate-500 uppercase flex items-center gap-2">
+                    <Ban size={14} className="text-rose-400" />
+                    <span>Restringir por SKU {blockedSkus.length > 0 && `(${blockedSkus.length})`}</span>
+                  </label>
+                  <p className="text-[10px] text-slate-400 mt-0.5">Adicione SKUs específicos que este vendedor e seus clientes <span className="text-rose-500 font-bold">NÃO</span> verão.</p>
+                </div>
+                {blockedSkus.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setBlockedSkus([])}
+                    className="text-[10px] text-rose-500 hover:text-rose-700 font-bold uppercase transition-colors"
+                  >
+                    Limpar todos
+                  </button>
+                )}
               </div>
 
               <div className="flex gap-2">
                 <input
                   type="text"
-                  className="flex-1 p-2 text-xs bg-slate-50 border border-slate-200 rounded-lg outline-none focus:ring-2 focus:ring-primary/20 uppercase font-mono"
-                  placeholder="Digite o SKU..."
+                  className="flex-1 p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg outline-none focus:ring-2 focus:ring-primary/20 uppercase font-mono"
+                  placeholder="Digite ou cole SKUs (ex: 54801, 10284)..."
                   value={newSku}
                   onChange={e => setNewSku(e.target.value.toUpperCase())}
                   onKeyDown={e => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
-                      if (newSku.trim() && !blockedSkus.includes(newSku.trim())) {
-                        setBlockedSkus([...blockedSkus, newSku.trim()]);
-                        setNewSku('');
-                      }
+                      handleAddSkus();
                     }
                   }}
                 />
                 <button
                   type="button"
-                  onClick={() => {
-                    if (newSku.trim() && !blockedSkus.includes(newSku.trim())) {
-                      setBlockedSkus([...blockedSkus, newSku.trim()]);
-                      setNewSku('');
-                    }
-                  }}
-                  className="px-3 py-2 bg-slate-900 text-white rounded-lg text-xs font-bold"
+                  onClick={() => handleAddSkus()}
+                  className="px-4 py-2.5 bg-slate-900 text-white rounded-lg text-xs font-bold hover:bg-slate-800 transition-colors shadow-sm"
                 >
-                  Add
+                  Adicionar
                 </button>
               </div>
 
-              <div className="flex flex-wrap gap-2">
-                {blockedSkus.map(sku => (
-                  <span key={sku} className="inline-flex items-center gap-1.5 px-2 py-1 bg-rose-50 text-rose-600 border border-rose-100 rounded-lg text-[10px] font-black font-mono">
-                    {sku}
-                    <button type="button" onClick={() => setBlockedSkus(blockedSkus.filter(s => s !== sku))} className="text-rose-400 hover:text-rose-600">
-                      <X size={12} />
+              {blockedSkus.length > 8 && (
+                <div className="relative">
+                  <input
+                    type="text"
+                    className="w-full p-1.5 pl-3 text-[11px] bg-slate-50/70 border border-slate-200 rounded-lg outline-none focus:ring-1 focus:ring-primary/30 uppercase font-mono"
+                    placeholder="Filtrar códigos adicionados..."
+                    value={skuSearchFilter}
+                    onChange={e => setSkuSearchFilter(e.target.value.toUpperCase())}
+                  />
+                  {skuSearchFilter && (
+                    <button
+                      type="button"
+                      onClick={() => setSkuSearchFilter('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs"
+                    >
+                      ×
                     </button>
-                  </span>
-                ))}
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto pr-1 custom-scrollbar">
+                {blockedSkus
+                  .filter(sku => !skuSearchFilter || sku.includes(skuSearchFilter))
+                  .map(sku => (
+                    <span key={sku} className="inline-flex items-center gap-1.5 px-2 py-1 bg-rose-50 text-rose-600 border border-rose-100 rounded-lg text-[10px] font-black font-mono">
+                      {sku}
+                      <button type="button" onClick={() => setBlockedSkus(blockedSkus.filter(s => s !== sku))} className="text-rose-400 hover:text-rose-600">
+                        <X size={12} />
+                      </button>
+                    </span>
+                  ))}
               </div>
             </div>
 

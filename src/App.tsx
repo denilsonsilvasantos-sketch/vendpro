@@ -118,14 +118,21 @@ function TopBar({ messages }: { messages?: string[] }) {
   );
 }
 
-function SidebarItem({ icon, label, active, onClick }: { icon: React.ReactNode, label: string, active: boolean, onClick: () => void }) {
+function SidebarItem({ icon, label, active = false, onClick, badge }: { icon: React.ReactNode, label: string, active?: boolean, onClick: () => void, badge?: string }) {
   return (
     <button 
       onClick={onClick}
-      className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg font-semibold text-[11px] transition-all ${active ? 'bg-primary text-white shadow-md shadow-primary/20' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-700'}`}
+      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg font-semibold text-[11px] transition-all ${active ? 'bg-primary text-white shadow-md shadow-primary/20' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-700'}`}
     >
-      {icon}
-      <span className="uppercase tracking-[0.08em]">{label}</span>
+      <div className="flex items-center gap-2.5">
+        {icon}
+        <span className="uppercase tracking-[0.08em]">{label}</span>
+      </div>
+      {badge && (
+        <span className="px-1.5 py-0.5 text-[9px] font-black bg-rose-500 text-white rounded-full leading-none">
+          {badge}
+        </span>
+      )}
     </button>
   );
 }
@@ -596,7 +603,7 @@ export default function App() {
             }
           }
         } else if (supabase && role === 'customer' && user?.id) {
-          // Refresh current customer data to get latest blocked brands from seller
+          // Refresh current customer data to get latest blocked brands and SKUs from seller
           const { data: currentCustomer, error: refreshError } = await supabase
             .from('customers')
             .select('*, sellers!seller_id(*)')
@@ -608,12 +615,16 @@ export default function App() {
           }
             
           if (currentCustomer) {
+            const sellerBrands = currentCustomer.sellers?.marcas_bloqueadas || currentCustomer.vendedor_marcas_bloqueadas || [];
+            const sellerSkus = currentCustomer.sellers?.skus_bloqueados || currentCustomer.vendedor_skus_bloqueados || [];
+
             const updatedUser = {
               ...user,
               ...currentCustomer,
               vendedor_nome: currentCustomer.sellers?.nome,
               vendedor_whatsapp: currentCustomer.sellers?.whatsapp,
-              vendedor_marcas_bloqueadas: currentCustomer.sellers?.marcas_bloqueadas || [],
+              vendedor_marcas_bloqueadas: sellerBrands,
+              vendedor_skus_bloqueados: sellerSkus,
             };
             setUser(updatedUser);
           }
@@ -627,21 +638,38 @@ export default function App() {
           let blockedSkus: string[] = [];
           
           if (role === 'seller' && user?.id) {
-            blockedBrandIds = user.marcas_bloqueadas || [];
-            blockedSkus = user.skus_bloqueados || [];
-            
+            // Buscar dados mais recentes do vendedor
+            let currentSellerData = user;
+            const { data: freshSeller } = await supabase.from('sellers').select('marcas_bloqueadas, skus_bloqueados').eq('id', user.id).maybeSingle();
+            if (freshSeller) currentSellerData = { ...user, ...freshSeller };
+
+            blockedBrandIds = currentSellerData.marcas_bloqueadas || [];
+            blockedSkus = currentSellerData.skus_bloqueados || [];
+          } else if (role === 'customer' && user?.id) {
+            // Buscar dados mais recentes do cliente e seu vendedor
+            let sellerBrands = user?.vendedor_marcas_bloqueadas || [];
+            let sellerSkus = user?.vendedor_skus_bloqueados || [];
+
+            if (user?.seller_id) {
+              const { data: freshSeller } = await supabase.from('sellers').select('marcas_bloqueadas, skus_bloqueados').eq('id', user.seller_id).maybeSingle();
+              if (freshSeller) {
+                sellerBrands = freshSeller.marcas_bloqueadas || [];
+                sellerSkus = freshSeller.skus_bloqueados || [];
+              }
+            }
+
+            blockedBrandIds = sellerBrands;
+            blockedSkus = sellerSkus;
+          }
+
+          if (role === 'seller' || role === 'customer') {
+            const normalizedBlockedSkus = (blockedSkus || []).map(s => String(s).trim().toUpperCase()).filter(Boolean);
+
             finalProducts = fetchedProducts.filter(p => {
               const brandBlocked = p.brand_id && blockedBrandIds.includes(p.brand_id);
-              const skuBlocked = p.sku && blockedSkus.includes(p.sku);
-              return !brandBlocked && !skuBlocked;
-            });
-          } else if (role === 'customer') {
-            blockedBrandIds = user?.vendedor_marcas_bloqueadas || [];
-            blockedSkus = user?.vendedor_skus_bloqueados || [];
-            
-            finalProducts = fetchedProducts.filter(p => {
-              const brandBlocked = p.brand_id && blockedBrandIds.includes(p.brand_id);
-              const skuBlocked = p.sku && blockedSkus.includes(p.sku);
+              const pSku = p.sku ? String(p.sku).trim().toUpperCase() : '';
+              const varietySkus = (p.variacoes_flat || []).map((v: any) => String(v.sku || '').trim().toUpperCase()).filter(Boolean);
+              const skuBlocked = (pSku && normalizedBlockedSkus.includes(pSku)) || varietySkus.some((vSku: string) => normalizedBlockedSkus.includes(vSku));
               return !brandBlocked && !skuBlocked;
             });
           }
@@ -741,7 +769,8 @@ export default function App() {
                 ...data,
                 vendedor_nome: sellerData.nome,
                 vendedor_whatsapp: sellerData.whatsapp,
-                vendedor_marcas_bloqueadas: sellerData.marcas_bloqueadas || []
+                vendedor_marcas_bloqueadas: sellerData.marcas_bloqueadas || [],
+                vendedor_skus_bloqueados: sellerData.skus_bloqueados || []
               });
               return;
             }
@@ -2201,7 +2230,7 @@ function LoginScreen({ onLogin }: { onLogin: (role: UserRole, user: any, compani
                 {copied ? <Check size={16} /> : <Copy size={16} />}
                 {copied ? 'Copiado!' : 'Copiar Dados de Acesso'}
               </button>
-              <button onClick={() => onLogin('customer', { ...createdCustomer, sellerCode, vendedor_nome: sellerInfo.nome, vendedor_whatsapp: sellerInfo.whatsapp, vendedor_marcas_bloqueadas: sellerInfo.marcas_bloqueadas || [] }, availableCompanies)} className="w-full py-3.5 bg-primary text-white rounded-xl font-black text-xs uppercase tracking-widest hover:bg-primary/90 transition-all">
+              <button onClick={() => onLogin('customer', { ...createdCustomer, sellerCode, vendedor_nome: sellerInfo.nome, vendedor_whatsapp: sellerInfo.whatsapp, vendedor_marcas_bloqueadas: sellerInfo.marcas_bloqueadas || [], vendedor_skus_bloqueados: sellerInfo.skus_bloqueados || [] }, availableCompanies)} className="w-full py-3.5 bg-primary text-white rounded-xl font-black text-xs uppercase tracking-widest hover:bg-primary/90 transition-all">
                 Entrar no App
               </button>
             </div>

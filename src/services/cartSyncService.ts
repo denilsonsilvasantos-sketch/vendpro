@@ -22,6 +22,7 @@ export function broadcastCartUpdate(
 
   syncTimeout = setTimeout(async () => {
     try {
+      if (!supabase) return;
       const channel = supabase.channel(`company-active-carts-${companyId}`);
       
       const payload: ActiveCart = {

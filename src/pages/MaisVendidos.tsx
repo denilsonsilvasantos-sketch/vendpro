@@ -119,10 +119,13 @@ export default function MaisVendidos({ companyId, role, user }: { companyId: str
           }));
 
           // Filter out blocked SKUs and restricted brands (for global search)
-          const filteredProducts = decodedProductsResult.filter(p => 
-            !blockedSkus.includes(p.sku) && 
-            !blockedBrandIds.includes(p.brand_id)
-          );
+          const normalizedBlockedSkus = (blockedSkus || []).map((s: string) => String(s).trim().toUpperCase()).filter(Boolean);
+          const filteredProducts = decodedProductsResult.filter(p => {
+            const pSku = p.sku ? String(p.sku).trim().toUpperCase() : '';
+            const varietySkus = (p.variacoes_flat || []).map((v: any) => String(v.sku || '').trim().toUpperCase()).filter(Boolean);
+            const isSkuBlocked = (pSku && normalizedBlockedSkus.includes(pSku)) || varietySkus.some((v: string) => normalizedBlockedSkus.includes(v));
+            return !isSkuBlocked && !blockedBrandIds.includes(p.brand_id);
+          });
 
           if (filteredProducts.length === 0) {
             setData([]);

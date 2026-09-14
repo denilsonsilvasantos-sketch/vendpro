@@ -48,7 +48,7 @@ import {
 } from 'lucide-react';
 import { useCart } from './hooks/useCart';
 import { useNotifications } from './hooks/useNotifications';
-import { broadcastCartUpdate, broadcastCartCleared } from './services/cartSyncService';
+import { broadcastCartUpdate, broadcastCartCleared, broadcastOrderPlaced } from './services/cartSyncService';
 import ActiveCartsModal from './components/ActiveCartsModal';
 import { subscribeToPush, isPushSupported } from './services/pushService';
 import SalesAIChat from './components/SalesAIChat';
@@ -502,6 +502,26 @@ export default function App() {
           }
           
           console.log("Pedido salvo com sucesso no banco de dados. ID:", order.id);
+
+          // Clear active cart broadcast immediately so customer is removed from open carts
+          if (resolvedCustomerId) {
+            broadcastCartCleared(targetCompanyId, resolvedCustomerId);
+          }
+
+          // Broadcast new order to company and seller in real-time
+          broadcastOrderPlaced(targetCompanyId, {
+            id: order.id,
+            company_id: targetCompanyId,
+            customer_id: resolvedCustomerId || undefined,
+            seller_id: resolvedSellerId || undefined,
+            brand_id: targetBrandId || undefined,
+            total: total,
+            status: 'pending',
+            client_name: clientName,
+            client_empresa: user?.nome_empresa,
+            client_whatsapp: user?.whatsapp || (whatsappNumber ? whatsappNumber.replace(/\D/g, '') : undefined),
+            created_at: new Date().toISOString()
+          });
         }
       } catch (err: any) {
         console.error("Erro ao salvar pedido no banco de dados:", err);
@@ -1509,7 +1529,7 @@ export default function App() {
             />
           )}
         
-        <div className="max-w-7xl mx-auto px-4 md:px-8 py-8">
+        <div className={`mx-auto py-6 ${['pedidos', 'produtos', 'pendencias', 'maisvendidos', 'vendedores', 'clientes'].includes(activeTab) ? 'max-w-[1700px] w-full px-2 sm:px-4 md:px-8' : 'max-w-7xl px-4 md:px-8'}`}>
           <Suspense fallback={<PageLoader />}>
             {activeTab === 'dashboard' && (
               <Dashboard 
@@ -1638,59 +1658,56 @@ export default function App() {
             initial={{ opacity: 0, y: 50, scale: 0.95 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 20, scale: 0.95 }}
-            className="fixed bottom-6 right-6 z-50 max-w-sm w-full bg-white rounded-2xl shadow-2xl border border-slate-100 p-4 flex items-start gap-3.5"
+            className="fixed bottom-6 right-6 z-50 max-w-md w-full bg-white rounded-3xl shadow-2xl shadow-slate-900/20 border-2 border-emerald-500/40 p-4 sm:p-5 flex items-start gap-4"
           >
-            <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 text-white ${latestToast.type === 'cart' ? 'bg-amber-500 shadow-amber-500/20' : 'bg-primary shadow-primary/20'} shadow-lg`}>
-              {latestToast.type === 'cart' ? <ShoppingCart size={20} /> : <CheckCircle2 size={20} />}
+            <div className="w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 text-white bg-emerald-600 shadow-lg shadow-emerald-600/30">
+              <CheckCircle2 size={24} />
             </div>
             <div className="flex-1 min-w-0">
-              <div className="flex items-center justify-between">
-                <p className="text-[10px] font-black uppercase tracking-wider text-slate-400">
-                  {latestToast.type === 'cart' ? '🛒 Cliente no Carrinho' : '🛍 Novo Pedido'}
-                </p>
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-emerald-700 bg-emerald-100/70 px-2.5 py-0.5 rounded-full">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-ping"></span>
+                  🛍 Novo Pedido Enviado!
+                </span>
                 <button onClick={dismissToast} className="text-slate-400 hover:text-slate-600 p-1">
-                  <X size={14} />
+                  <X size={16} />
                 </button>
               </div>
-              <p className="text-xs font-bold text-slate-800 truncate mt-0.5">{latestToast.client_name}</p>
-              <p className="text-xs font-black text-amber-600">R$ {latestToast.total.toFixed(2)}</p>
-              <div className="flex items-center gap-2 mt-2">
-                {latestToast.type === 'cart' ? (
-                  <>
-                    <button
-                      onClick={() => {
-                        setIsCartTrackerOpen(true);
-                        dismissToast();
-                      }}
-                      className="px-2.5 py-1 bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold rounded-lg transition-colors"
-                    >
-                      Ver Carrinho
-                    </button>
-                    {latestToast.client_whatsapp && (
-                      <button
-                        onClick={() => {
-                          const cleanPhone = (latestToast.client_whatsapp || '').replace(/\D/g, '');
-                          const msg = `Olá ${latestToast.client_name.split(' ')[0]}! Vi que você começou a montar um pedido no nosso catálogo online (Total: R$ ${latestToast.total.toFixed(2)}). Teve alguma dúvida sobre modelos, tamanhos ou pagamento? Posso te ajudar a finalizar seu pedido! 😊`;
-                          const url = `https://wa.me/${cleanPhone.startsWith('55') ? cleanPhone : '55' + cleanPhone}?text=${encodeURIComponent(msg)}`;
-                          window.open(url, '_blank');
-                          dismissToast();
-                        }}
-                        className="px-2.5 py-1 bg-emerald-500 hover:bg-emerald-600 text-white text-[11px] font-bold rounded-lg transition-colors flex items-center gap-1"
-                      >
-                        <MessageCircle size={12} />
-                        Ajudar
-                      </button>
-                    )}
-                  </>
-                ) : (
+              <p className="text-sm font-extrabold text-slate-900 truncate mt-1">
+                {latestToast.client_name}
+              </p>
+              {latestToast.client_empresa && (
+                <p className="text-xs text-slate-500 font-medium truncate">
+                  {latestToast.client_empresa}
+                </p>
+              )}
+              <p className="text-sm font-black text-emerald-600 mt-1">
+                Total: R$ {latestToast.total.toFixed(2)}
+              </p>
+              <div className="flex items-center gap-2 mt-3">
+                <button
+                  onClick={() => {
+                    setActiveTab('pedidos');
+                    dismissToast();
+                  }}
+                  className="px-3.5 py-1.5 bg-primary hover:bg-primary/90 text-white text-xs font-bold rounded-xl transition-all shadow-md shadow-primary/20 flex items-center gap-1.5"
+                >
+                  <Eye size={13} />
+                  Ver Pedidos
+                </button>
+                {latestToast.client_whatsapp && (
                   <button
                     onClick={() => {
-                      setActiveTab('pedidos');
+                      const cleanPhone = (latestToast.client_whatsapp || '').replace(/\D/g, '');
+                      const msg = `Olá ${latestToast.client_name.split(' ')[0]}! Recebemos seu pedido no valor de R$ ${latestToast.total.toFixed(2)} no sistema. Muito obrigado!`;
+                      const url = `https://wa.me/${cleanPhone.startsWith('55') ? cleanPhone : '55' + cleanPhone}?text=${encodeURIComponent(msg)}`;
+                      window.open(url, '_blank');
                       dismissToast();
                     }}
-                    className="px-2.5 py-1 bg-primary hover:bg-primary/90 text-white text-[11px] font-bold rounded-lg transition-colors"
+                    className="px-3.5 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-bold rounded-xl transition-colors flex items-center gap-1.5"
                   >
-                    Ver Pedido
+                    <MessageCircle size={13} />
+                    WhatsApp
                   </button>
                 )}
               </div>

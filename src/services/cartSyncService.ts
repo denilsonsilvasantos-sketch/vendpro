@@ -85,3 +85,33 @@ export function broadcastCartCleared(companyId: string | null, customerId: strin
     console.warn('Erro ao notificar limpeza de carrinho:', err);
   }
 }
+
+export function broadcastOrderPlaced(
+  companyId: string | null,
+  order: {
+    id: string;
+    company_id: string;
+    customer_id?: string;
+    seller_id?: string;
+    brand_id?: string;
+    total: number;
+    status?: string;
+    client_name?: string;
+    client_empresa?: string;
+    client_whatsapp?: string;
+    created_at?: string;
+  }
+) {
+  if (!supabase || !companyId || !order?.id) return;
+  try {
+    const channel = supabase.channel(`company-orders-broadcast-${companyId}`);
+    channel.send({
+      type: 'broadcast',
+      event: 'order_created',
+      payload: order
+    });
+  } catch (err) {
+    console.warn('Erro ao transmitir broadcast de novo pedido:', err);
+  }
+}
+

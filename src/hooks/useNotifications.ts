@@ -25,36 +25,41 @@ function getSeenAt(): string {
   return localStorage.getItem(STORAGE_KEY) || new Date(0).toISOString();
 }
 
+/**
+ * Som de notificação.
+ * Para pedidos: Chime audível de 4 notas ascendentes (C5 -> E5 -> G5 -> C6).
+ * Para carrinhos: Silencioso por padrão para evitar spam sonoro no vendedor.
+ */
 export function playNotificationSound(type: 'order' | 'cart' = 'order') {
+  if (type === 'cart') return; // Silenciar carrinhos para não tirar foco de pedidos reais
+
   try {
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.connect(gain);
-    gain.connect(ctx.destination);
 
-    if (type === 'order') {
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(587.33, now); // D5
-      osc.frequency.setValueAtTime(880, now + 0.12); // A5
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
-      osc.start(now);
-      osc.stop(now + 0.45);
-    } else {
+    const tones = [
+      { freq: 523.25, time: 0, duration: 0.12 },     // C5
+      { freq: 659.25, time: 0.11, duration: 0.12 },    // E5
+      { freq: 783.99, time: 0.22, duration: 0.14 },    // G5
+      { freq: 1046.50, time: 0.35, duration: 0.45 },   // C6
+    ];
+
+    tones.forEach(({ freq, time, duration }) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
       osc.type = 'triangle';
-      osc.frequency.setValueAtTime(523.25, now); // C5
-      osc.frequency.setValueAtTime(659.25, now + 0.09); // E5
-      gain.gain.setValueAtTime(0.18, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
-      osc.start(now);
-      osc.stop(now + 0.35);
-    }
+      osc.frequency.setValueAtTime(freq, now + time);
+      gain.gain.setValueAtTime(0.35, now + time);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + time + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + time);
+      osc.stop(now + time + duration);
+    });
   } catch (_) {
-    // Audio might be muted or blocked before user gesture
+    // Audio might be restricted until user interacts with the page
   }
 }
 
@@ -63,8 +68,11 @@ export function useNotifications(companyId: string | null, role?: string | null,
   const [activeCarts, setActiveCarts] = useState<ActiveCart[]>([]);
   const [latestToast, setLatestToast] = useState<AppNotification | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
+
   const orderChannelRef = useRef<any>(null);
+  const orderBroadcastRef = useRef<any>(null);
   const cartChannelRef = useRef<any>(null);
+  const notifiedOrderIdsRef = useRef<Set<string>>(new Set());
 
   const enabled = role === 'seller' || role === 'company';
   const cartsStorageKey = companyId ? `vendpro_active_carts_${companyId}` : 'vendpro_active_carts';
@@ -97,7 +105,7 @@ export function useNotifications(companyId: string | null, role?: string | null,
       .select('*, customer:customers!customer_id (nome, nome_empresa, whatsapp, seller_id)')
       .eq('company_id', companyId)
       .order('created_at', { ascending: false })
-      .limit(20);
+      .limit(30);
 
     if (role === 'seller' && sellerId) {
       query = query.eq('seller_id', sellerId);
@@ -107,70 +115,95 @@ export function useNotifications(companyId: string | null, role?: string | null,
     if (!data) return;
 
     const seenAt = getSeenAt();
-    const mapped: AppNotification[] = data.map((o: any) => ({
-      id: o.id,
-      type: 'order',
-      order_id: o.id,
-      customer_id: o.customer_id,
-      client_name: o.customer?.nome || o.customer?.nome_empresa || o.client_name || 'Cliente',
-      client_empresa: o.customer?.nome_empresa,
-      client_whatsapp: o.customer?.whatsapp,
-      seller_id: o.seller_id,
-      total: Number(o.total || 0),
-      created_at: o.created_at,
-      read: o.created_at <= seenAt,
-    }));
+    const mapped: AppNotification[] = data.map((o: any) => {
+      if (o.id) notifiedOrderIdsRef.current.add(o.id);
+      return {
+        id: o.id,
+        type: 'order',
+        order_id: o.id,
+        customer_id: o.customer_id,
+        client_name: o.customer?.nome || o.customer?.nome_empresa || o.client_name || 'Cliente',
+        client_empresa: o.customer?.nome_empresa,
+        client_whatsapp: o.customer?.whatsapp,
+        seller_id: o.seller_id,
+        total: Number(o.total || 0),
+        created_at: o.created_at,
+        read: o.created_at <= seenAt,
+      };
+    });
 
     setNotifications(mapped);
     setUnreadCount(mapped.filter(n => !n.read).length);
   }, [companyId, role, sellerId, enabled, loadSavedCarts]);
 
-  const addOrderNotification = useCallback((order: any) => {
+  const addOrderNotification = useCallback((order: any, shouldAlert = true) => {
+    if (!order?.id) return;
+
+    // Deduplicate so we don't alert twice for the same order
+    const isAlreadyNotified = notifiedOrderIdsRef.current.has(order.id);
+    notifiedOrderIdsRef.current.add(order.id);
+
+    const clientName = order.client_name || 
+      order.customer?.nome || 
+      order.customer?.nome_empresa || 
+      order.client_empresa || 
+      'Novo Cliente';
+
     const notif: AppNotification = {
       id: order.id,
       type: 'order',
       order_id: order.id,
       customer_id: order.customer_id,
-      client_name: order.client_name || 'Novo cliente',
-      client_whatsapp: order.customer?.whatsapp,
+      client_name: clientName,
+      client_empresa: order.customer?.nome_empresa || order.client_empresa,
+      client_whatsapp: order.customer?.whatsapp || order.client_whatsapp,
       seller_id: order.seller_id,
       total: Number(order.total || 0),
-      created_at: order.created_at,
+      created_at: order.created_at || new Date().toISOString(),
       read: false,
     };
 
-    setNotifications(prev => [notif, ...prev.filter(n => n.id !== notif.id).slice(0, 24)]);
-    setUnreadCount(prev => prev + 1);
-    setLatestToast(notif);
-    playNotificationSound('order');
+    setNotifications(prev => {
+      const filtered = prev.filter(n => n.id !== notif.id);
+      return [notif, ...filtered].slice(0, 40);
+    });
 
-    // Remove from active carts if this customer had one
-    if (order.customer_id) {
+    // Remove from active carts if this customer had one open
+    const targetCustomerId = order.customer_id;
+    if (targetCustomerId) {
       setActiveCarts(prev => {
-        const next = prev.filter(c => c.customer_id !== order.customer_id);
+        const next = prev.filter(c => c.customer_id !== targetCustomerId);
         localStorage.setItem(cartsStorageKey, JSON.stringify(next));
         return next;
       });
     }
 
-    if ('Notification' in window && Notification.permission === 'granted') {
-      try {
-        new Notification('🛍 Novo Pedido Recebido!', {
-          body: `${notif.client_name} — R$ ${notif.total.toFixed(2)}`,
-          icon: '/pwa-192x192.png',
-          badge: '/pwa-192x192.png',
-          tag: `order-${order.id}`,
-        });
-      } catch (_) {}
+    if (shouldAlert && !isAlreadyNotified) {
+      setUnreadCount(prev => prev + 1);
+      setLatestToast(notif);
+      playNotificationSound('order');
+
+      if ('Notification' in window && Notification.permission === 'granted') {
+        try {
+          new Notification('🛍 NOVO PEDIDO RECEBIDO!', {
+            body: `${notif.client_name} — Total: R$ ${notif.total.toFixed(2)}`,
+            icon: '/pwa-192x192.png',
+            badge: '/pwa-192x192.png',
+            tag: `order-${order.id}`,
+            requireInteraction: true
+          });
+        } catch (_) {}
+      }
     }
   }, [cartsStorageKey]);
 
+  // Handle active carts purely as background tracker without interrupting orders
   const addCartNotification = useCallback((cartPayload: ActiveCart) => {
     if (role === 'seller' && sellerId && cartPayload.seller_id && cartPayload.seller_id !== sellerId) {
       return;
     }
 
-    // Update active carts list
+    // Update active carts state and storage for the Cart Tracker Modal / Counter
     setActiveCarts(prev => {
       let next = prev.filter(c => c.customer_id !== cartPayload.customer_id);
       if (cartPayload.item_count > 0) {
@@ -180,51 +213,32 @@ export function useNotifications(companyId: string | null, role?: string | null,
       return next;
     });
 
-    if (cartPayload.item_count === 0) return;
-
-    const notifId = `cart-${cartPayload.customer_id}`;
-    const notif: AppNotification = {
-      id: notifId,
-      type: 'cart',
-      customer_id: cartPayload.customer_id,
-      client_name: cartPayload.customer_name || 'Cliente',
-      client_empresa: cartPayload.customer_empresa,
-      client_whatsapp: cartPayload.customer_whatsapp,
-      seller_id: cartPayload.seller_id,
-      total: Number(cartPayload.total || 0),
-      product_count: cartPayload.product_count || cartPayload.item_count,
-      brand_name: cartPayload.brand_name,
-      cart_items: cartPayload.items,
-      created_at: cartPayload.updated_at || new Date().toISOString(),
-      read: false,
-    };
-
-    setNotifications(prev => [notif, ...prev.filter(n => n.id !== notifId).slice(0, 24)]);
-    setUnreadCount(prev => prev + 1);
-    setLatestToast(notif);
-    playNotificationSound('cart');
-
-    if ('Notification' in window && Notification.permission === 'granted') {
-      try {
-        new Notification('🛒 Cliente Montando Carrinho!', {
-          body: `${notif.client_name} adicionou itens — Total: R$ ${notif.total.toFixed(2)}`,
-          icon: '/pwa-192x192.png',
-          badge: '/pwa-192x192.png',
-          tag: `cart-${cartPayload.customer_id}`,
-        });
-      } catch (_) {}
-    }
+    // NOTE: Carts deliberately do NOT overwrite order toasts, do NOT increment unreadCount,
+    // and do NOT play loud sounds, adhering to user instruction that the system was
+    // overly focused on carts and failing to notify real orders.
   }, [cartsStorageKey, role, sellerId]);
 
   useEffect(() => {
     if (!enabled || !companyId) return;
     loadRecent();
-  }, [loadRecent]);
+  }, [loadRecent, enabled, companyId]);
 
   useEffect(() => {
     if (!supabase || !companyId || !enabled) return;
 
-    // 1. Listen for new orders
+    // 1. Instant Realtime Broadcast for New Orders (0ms latency)
+    orderBroadcastRef.current = supabase
+      .channel(`company-orders-broadcast-${companyId}`)
+      .on('broadcast', { event: 'order_created' }, (event) => {
+        if (event?.payload) {
+          const order = event.payload;
+          if (role === 'seller' && sellerId && order.seller_id && order.seller_id !== sellerId) return;
+          addOrderNotification(order, true);
+        }
+      })
+      .subscribe();
+
+    // 2. Postgres Changes Listener on `orders` table
     orderChannelRef.current = supabase
       .channel(`notifications-orders-${companyId}-${sellerId || 'all'}`)
       .on('postgres_changes', {
@@ -232,14 +246,60 @@ export function useNotifications(companyId: string | null, role?: string | null,
         schema: 'public',
         table: 'orders',
         filter: `company_id=eq.${companyId}`,
-      }, (payload) => {
+      }, async (payload) => {
         const order = payload.new;
-        if (role === 'seller' && sellerId && order.seller_id !== sellerId) return;
-        addOrderNotification(order);
+        if (role === 'seller' && sellerId && order.seller_id && order.seller_id !== sellerId) return;
+
+        // Enrich customer info if needed
+        if (order.customer_id && (!order.client_name || !order.customer?.whatsapp) && supabase) {
+          try {
+            const { data: cust } = await supabase
+              .from('customers')
+              .select('nome, nome_empresa, whatsapp')
+              .eq('id', order.customer_id)
+              .maybeSingle();
+            if (cust) {
+              order.client_name = order.client_name || cust.nome || cust.nome_empresa;
+              order.client_empresa = cust.nome_empresa;
+              order.client_whatsapp = cust.whatsapp;
+            }
+          } catch (_) {}
+        }
+        addOrderNotification(order, true);
       })
       .subscribe();
 
-    // 2. Listen for active carts realtime events
+    // 3. Resilient Polling Fallback: checks for new orders every 15 seconds
+    // to guarantee no order is ever missed due to connection drops or WebSocket reconnects
+    const pollTimer = setInterval(async () => {
+      try {
+        if (!supabase) return;
+        let q = supabase
+          .from('orders')
+          .select('*, customer:customers!customer_id (nome, nome_empresa, whatsapp, seller_id)')
+          .eq('company_id', companyId)
+          .order('created_at', { ascending: false })
+          .limit(8);
+
+        if (role === 'seller' && sellerId) {
+          q = q.eq('seller_id', sellerId);
+        }
+
+        const { data } = await q;
+        if (data && data.length > 0) {
+          data.forEach((o: any) => {
+            if (!notifiedOrderIdsRef.current.has(o.id)) {
+              // Check if order was created in the last 15 minutes
+              const ageMs = Date.now() - new Date(o.created_at).getTime();
+              const isRecent = ageMs < 15 * 60 * 1000;
+              addOrderNotification(o, isRecent);
+            }
+          });
+        }
+      } catch (_) {}
+    }, 15000);
+
+    // 4. Listen for active carts realtime events
     cartChannelRef.current = supabase
       .channel(`company-active-carts-${companyId}`)
       .on('broadcast', { event: 'cart_activity' }, (event) => {
@@ -259,7 +319,9 @@ export function useNotifications(companyId: string | null, role?: string | null,
       .subscribe();
 
     return () => {
+      clearInterval(pollTimer);
       if (supabase) {
+        if (orderBroadcastRef.current) supabase.removeChannel(orderBroadcastRef.current);
         if (orderChannelRef.current) supabase.removeChannel(orderChannelRef.current);
         if (cartChannelRef.current) supabase.removeChannel(cartChannelRef.current);
       }

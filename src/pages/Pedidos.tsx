@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { supabase } from '../integrations/supabaseClient';
+import { broadcastOrderPlaced } from '../services/cartSyncService';
 import { X, Eye, ShoppingBag, TrendingUp, AlertTriangle, PackageSearch, Calendar, CreditCard, Filter, Trash2, AlertCircle, Search, Send, Edit2, Check, Plus, FileSpreadsheet, Keyboard, Upload, User as UserIcon, ChevronRight, ChevronLeft, FileText, RotateCcw } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -246,6 +247,23 @@ export default function Pedidos({ companyId, role, user }: { companyId: string |
       const { error: itemsErr } = await supabase.from('order_items').insert(itemsToInsert);
       if (itemsErr) throw itemsErr;
 
+      // Broadcast new order in real-time
+      if (companyId) {
+        broadcastOrderPlaced(companyId, {
+          id: order.id,
+          company_id: companyId,
+          customer_id: typingCustomerId || undefined,
+          seller_id: typingSellerId || selectedCust?.seller_id || undefined,
+          brand_id: typingBrandId || typingItems[0]?.brand_id,
+          total: subtotal,
+          status: 'typed',
+          client_name: selectedCust?.nome_empresa || selectedCust?.nome || 'Manual',
+          client_empresa: selectedCust?.nome_empresa,
+          client_whatsapp: selectedCust?.whatsapp,
+          created_at: orderData.created_at
+        });
+      }
+
       setIsTypingModalOpen(false);
       setTypingItems([]);
       setTypingStep('items');
@@ -338,6 +356,19 @@ export default function Pedidos({ companyId, role, user }: { companyId: string |
       const itemsWithOrderId = validItems.map(i => ({ ...i, order_id: order.id }));
       const { error: itemsErr } = await supabase.from('order_items').insert(itemsWithOrderId);
       if (itemsErr) throw itemsErr;
+
+      // Broadcast new order in real-time
+      if (companyId) {
+        broadcastOrderPlaced(companyId, {
+          id: order.id,
+          company_id: companyId,
+          brand_id: brandId,
+          total: subtotal,
+          status: 'pending',
+          client_name: 'Importado (Sem Cliente)',
+          created_at: orderData.created_at
+        });
+      }
 
       alert('Pedido importado com sucesso!');
       fetchOrders();
@@ -880,6 +911,18 @@ export default function Pedidos({ companyId, role, user }: { companyId: string |
       const itemsWithOrderId = validItemsToInsert.map(i => ({ ...i, order_id: order.id }));
       const { error: itemsErr } = await supabase.from('order_items').insert(itemsWithOrderId);
       if (itemsErr) throw itemsErr;
+
+      // Broadcast new order in real-time
+      if (companyId) {
+        broadcastOrderPlaced(companyId, {
+          id: order.id,
+          company_id: companyId,
+          total: total,
+          status: 'pending',
+          client_name: finalClientName,
+          created_at: dateToSave
+        });
+      }
 
       alert('Pedido em PDF importado com sucesso!');
       fetchOrders();
@@ -1865,12 +1908,12 @@ export default function Pedidos({ companyId, role, user }: { companyId: string |
   );
 
   return (
-    <div className="p-6 space-y-6">
-      <div className="flex items-center justify-between">
-        <h1 className="text-3xl font-black text-slate-900 tracking-tight">
+    <div className="p-2 sm:p-4 md:p-6 space-y-6 w-full">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">
           {role === 'customer' ? 'Meus Pedidos' : 'Pedidos'}
         </h1>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {canEditOrder && (
             <>
               <button
@@ -2070,32 +2113,32 @@ export default function Pedidos({ companyId, role, user }: { companyId: string |
         </div>
       )}
 
-      <div className="bg-white rounded-[32px] shadow-xl shadow-slate-200/50 overflow-hidden border border-slate-100">
-        <div className="overflow-x-auto">
-          <table className="w-full">
+      <div className="bg-white rounded-[24px] sm:rounded-[32px] shadow-xl shadow-slate-200/50 overflow-hidden border border-slate-100">
+        <div className="overflow-x-auto w-full">
+          <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="bg-slate-50/50 border-b border-slate-100">
-                {isSelectionMode && <th className="p-6 text-left w-10"></th>}
-                <th className="p-6 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400">ID</th>
+              <tr className="bg-slate-50/70 border-b border-slate-100">
+                {isSelectionMode && <th className="px-3 py-3.5 text-left w-10"></th>}
+                <th className="px-3.5 py-3.5 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400 whitespace-nowrap">ID</th>
                 {role !== 'customer' && (
                   <>
-                    <th className="p-6 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400">Empresa</th>
-                    <th className="p-6 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400">Responsável</th>
+                    <th className="px-3.5 py-3.5 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400 min-w-[130px]">Empresa</th>
+                    <th className="px-3.5 py-3.5 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400 min-w-[110px]">Responsável</th>
                   </>
                 )}
-                <th className="p-6 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400">Marca</th>
-                <th className="p-6 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400 hidden sm:table-cell">Data</th>
-                <th className="p-6 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400">Total</th>
-                {canEditOrder && <th className="p-6 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400 hidden md:table-cell">Pagamento</th>}
-                <th className="p-6 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400">Status</th>
-                <th className="p-6 text-right text-[10px] font-bold uppercase tracking-widest text-slate-400">Ações</th>
+                <th className="px-3.5 py-3.5 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400 whitespace-nowrap">Marca</th>
+                <th className="px-3.5 py-3.5 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400 hidden sm:table-cell whitespace-nowrap">Data</th>
+                <th className="px-3.5 py-3.5 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400 whitespace-nowrap">Total</th>
+                {canEditOrder && <th className="px-3.5 py-3.5 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400 hidden md:table-cell whitespace-nowrap">Pagamento</th>}
+                <th className="px-3.5 py-3.5 text-left text-[10px] font-bold uppercase tracking-widest text-slate-400 whitespace-nowrap">Status</th>
+                <th className="px-4 py-3.5 text-right text-[10px] font-bold uppercase tracking-widest text-slate-400 whitespace-nowrap min-w-[100px]">Ações</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-50">
               {filteredOrders.map((order, index) => (
-                <tr key={order.id} className={`hover:bg-slate-50/50 transition-colors ${selectedOrderIds.includes(order.id) ? 'bg-primary/5' : ''}`}>
+                <tr key={order.id} className={`hover:bg-slate-50/60 transition-colors ${selectedOrderIds.includes(order.id) ? 'bg-primary/5' : ''}`}>
                   {isSelectionMode && (
-                    <td className="p-6">
+                    <td className="px-3 py-3">
                       <input 
                         type="checkbox" 
                         checked={selectedOrderIds.includes(order.id)}
@@ -2104,11 +2147,11 @@ export default function Pedidos({ companyId, role, user }: { companyId: string |
                       />
                     </td>
                   )}
-                  <td className="p-6">
+                  <td className="px-3.5 py-3 whitespace-nowrap">
                     <div className="flex items-center gap-1.5">
-                      <span className={`font-mono text-xs font-bold px-2 py-1 rounded-lg border transition-all ${
+                      <span className={`font-mono text-xs font-bold px-2 py-0.5 rounded-lg border transition-all ${
                         order.seller_id 
-                          ? 'text-slate-400 bg-slate-100 border-transparent' 
+                          ? 'text-slate-500 bg-slate-100 border-transparent' 
                           : 'text-rose-600 bg-rose-50 border-rose-100 font-extrabold animate-pulse'
                       }`}>
                         #{filteredOrders.length - index}
@@ -2122,45 +2165,45 @@ export default function Pedidos({ companyId, role, user }: { companyId: string |
                   </td>
                   {role !== 'customer' && (
                     <>
-                      <td className="p-6">
-                        <button onClick={() => openOrderDetails(order)} className="text-xs font-bold text-slate-800 hover:text-primary transition-colors text-left uppercase">
+                      <td className="px-3.5 py-3">
+                        <button onClick={() => openOrderDetails(order)} className="text-xs font-bold text-slate-800 hover:text-primary transition-colors text-left uppercase line-clamp-2">
                           {order.customer?.nome_empresa || '—'}
                         </button>
                       </td>
-                      <td className="p-6">
-                        <span className="text-xs font-bold text-slate-600 uppercase">
+                      <td className="px-3.5 py-3">
+                        <span className="text-xs font-medium text-slate-600 uppercase line-clamp-1">
                           {order.customer?.nome || order.client_name || '—'}
                         </span>
                       </td>
                     </>
                   )}
-                  <td className="p-6">
-                    <span className="text-xs font-bold text-slate-600 uppercase tracking-tight">
+                  <td className="px-3.5 py-3 whitespace-nowrap">
+                    <span className="text-xs font-semibold text-slate-600 uppercase tracking-tight">
                       {getBrandName(order.brand_id)}
                     </span>
                   </td>
-                  <td className="p-6 hidden sm:table-cell">
+                  <td className="px-3.5 py-3 whitespace-nowrap hidden sm:table-cell">
                     <span className="text-xs text-slate-500 flex items-center gap-1.5">
-                      <Calendar size={12} className="text-slate-300" />
+                      <Calendar size={12} className="text-slate-400" />
                       {formatDate(order.created_at)}
                     </span>
                   </td>
-                  <td className="p-6">
-                    <span className="font-black text-primary">R$ {Number(order.total || 0).toFixed(2)}</span>
+                  <td className="px-3.5 py-3 whitespace-nowrap">
+                    <span className="font-black text-primary text-xs sm:text-sm">R$ {Number(order.total || 0).toFixed(2)}</span>
                   </td>
                   {canEditOrder && (
-                    <td className="p-6 hidden md:table-cell">
+                    <td className="px-3.5 py-3 whitespace-nowrap hidden md:table-cell">
                       {order.payment_method
-                        ? <span className="flex items-center gap-1.5 text-xs text-slate-600 font-bold"><CreditCard size={12} className="text-slate-300" />{order.payment_method}</span>
+                        ? <span className="flex items-center gap-1.5 text-xs text-slate-600 font-bold"><CreditCard size={12} className="text-slate-400" />{order.payment_method}</span>
                         : <span className="text-xs text-slate-300">—</span>}
                     </td>
                   )}
-                  <td className="p-6">
+                  <td className="px-3.5 py-3 whitespace-nowrap">
                     {role === 'customer' ? (
-                      <span className={`px-3 py-1.5 rounded-xl text-xs font-bold ${statusClass(order.status)}`}>{statusLabel(order.status)}</span>
+                      <span className={`px-2.5 py-1 rounded-xl text-[11px] font-bold ${statusClass(order.status)}`}>{statusLabel(order.status)}</span>
                     ) : (
                       <select value={order.status || 'pending'} onChange={e => handleStatusChange(order.id, e.target.value)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-bold border-none outline-none cursor-pointer ${statusClass(order.status)}`}>
+                        className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border-none outline-none cursor-pointer ${statusClass(order.status)}`}>
                         <option value="pending">Pendente</option>
                         <option value="typed">Digitado</option>
                         <option value="transmitted">Transmitido</option>
@@ -2169,14 +2212,22 @@ export default function Pedidos({ companyId, role, user }: { companyId: string |
                       </select>
                     )}
                   </td>
-                  <td className="p-6 text-right">
+                  <td className="px-4 py-3 text-right whitespace-nowrap min-w-[100px]">
                     <div className="flex items-center justify-end gap-1">
+                      <button 
+                        onClick={() => openOrderDetails(order)} 
+                        title="Ver detalhes do pedido" 
+                        className="p-1.5 text-slate-500 hover:text-primary hover:bg-primary/10 rounded-lg transition-all"
+                      >
+                        <Eye size={17} />
+                      </button>
                       {canEditOrder && (
                         <button 
                           onClick={() => setShowDeleteConfirm(order.id)} 
-                          className="p-2 text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-xl transition-all"
+                          title="Excluir pedido"
+                          className="p-1.5 text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition-all"
                         >
-                          <Trash2 size={18} />
+                          <Trash2 size={17} />
                         </button>
                       )}
                     </div>

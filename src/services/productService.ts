@@ -2,15 +2,54 @@ import { supabase } from "../integrations/supabaseClient";
 import { Product } from "../types";
 import { decodeHtmlEntities } from "../utils/text";
 
+export async function fetchAllProductsPaged(
+  companyId: string,
+  options?: { brandId?: string | null; select?: string; orderBy?: string }
+): Promise<{ data: any[]; error: any }> {
+  if (!supabase) {
+    return { data: [], error: new Error("Supabase não inicializado.") };
+  }
+
+  const pageSize = 1000;
+  const selectCols = options?.select || "*";
+  const allRows: any[] = [];
+  let from = 0;
+
+  while (true) {
+    let query = supabase
+      .from("products")
+      .select(selectCols)
+      .eq("company_id", companyId);
+
+    if (options?.brandId) {
+      query = query.eq("brand_id", options.brandId);
+    }
+    if (options?.orderBy) {
+      query = query.order(options.orderBy);
+    }
+
+    const { data, error } = await query.range(from, from + pageSize - 1);
+    if (error) {
+      return { data: allRows, error };
+    }
+    const batch = data || [];
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+    from += pageSize;
+  }
+
+  return { data: allRows, error: null };
+}
+
 export async function getProducts(companyId: string): Promise<Product[]> {
   if (!supabase) {
     console.error("Supabase não inicializado.");
     return [];
   }
 
-  // Busca produtos, marcas e categorias separadamente para garantir a margem mesmo sem join configurado
+  // Busca produtos (paginado para não limitar em 1000), marcas e categorias separadamente
   const [productsRes, brandsRes, categoriesRes] = await Promise.all([
-    supabase.from("products").select("*").eq("company_id", companyId).order("nome").limit(5000),
+    fetchAllProductsPaged(companyId, { orderBy: "nome" }),
     supabase.from("brands").select("id, name, margin_percentage").eq("company_id", companyId),
     supabase.from("categories").select("id, nome").eq("company_id", companyId)
   ]);

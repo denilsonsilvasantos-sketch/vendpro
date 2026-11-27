@@ -15,6 +15,59 @@ export interface ParsedCatalogProduct {
   category_name?: string;
   source: 'excel' | 'html' | 'pdf';
   low_confidence?: boolean;
+  has_explicit_price?: boolean;
+  raw_preco_padrao?: number;
+  raw_preco_tabela4?: number;
+}
+
+export async function readFileTextSmart(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const hasUtf8Bom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+
+  const utf8Text = new TextDecoder('utf-8').decode(buffer);
+  if (hasUtf8Bom) return utf8Text;
+
+  const declaresLatin1 = /<meta[^>]*charset\s*=\s*["']?\s*(?:iso-8859-1|windows-1252|latin1)/i.test(
+    utf8Text.slice(0, 4096)
+  );
+  if (utf8Text.includes('\uFFFD') || declaresLatin1) {
+    try {
+      return new TextDecoder('windows-1252').decode(buffer);
+    } catch {
+      return utf8Text;
+    }
+  }
+  return utf8Text;
+}
+
+export function parseStockQuantity(raw: string): number | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.replace(/\s+/g, '');
+  const m = cleaned.match(/^(-?)(\d+(?:[.,]\d+)*)$/);
+  if (!m) return undefined;
+
+  const sign = m[1] === '-' ? -1 : 1;
+  let numStr = m[2];
+
+  if (numStr.includes('.') && numStr.includes(',')) {
+    numStr = numStr.replace(/\./g, '').replace(',', '.');
+  } else if (numStr.includes(',')) {
+    if (/^\d{1,3}(,\d{3})+$/.test(numStr)) {
+      numStr = numStr.replace(/,/g, '');
+    } else {
+      numStr = numStr.replace(',', '.');
+    }
+  } else if (numStr.includes('.')) {
+    if (/^\d{1,3}(\.\d{3})+$/.test(numStr)) {
+      numStr = numStr.replace(/\./g, '');
+    }
+  }
+
+  const n = parseFloat(numStr);
+  if (isNaN(n)) return undefined;
+  const signed = sign * n;
+  return signed <= 0 ? 0 : Math.round(signed);
 }
 
 export function parseNumber(val: any, fallback = 0): number {
@@ -29,13 +82,17 @@ export function parseNumber(val: any, fallback = 0): number {
 
 function statusFromQtd(qtd: number | undefined): 'normal' | 'baixo' | 'ultimas' | 'esgotado' {
   if (qtd === undefined) return 'normal';
-  if (qtd === 0) return 'esgotado';
+  if (qtd <= 0) return 'esgotado';
   if (qtd < 10) return 'ultimas';
   return 'normal';
 }
 
 function extractQtdBoxAndMultiplo(nome: string): { qtdBox: number, multiploVenda: number } {
-  const qtdBoxMatch = nome.match(/BX\s*C\/(\d+)/i) || nome.match(/C\/(\d+)/i) || nome.match(/Emb\s*C\/(\d+)/i);
+  const qtdBoxMatch =
+    nome.match(/BX\s*C\/\s*(\d+)/i) ||
+    nome.match(/CX\s*C\/\s*(\d+)/i) ||
+    nome.match(/Emb\.?\s*C\/\s*(\d+)/i) ||
+    nome.match(/C\/\s*(\d+)/i);
   const multiploMatch = nome.match(/!(\d+)/) || nome.match(/Variação de (\d+) Modelos/i);
   return {
     qtdBox: qtdBoxMatch ? parseInt(qtdBoxMatch[1], 10) : 1,
@@ -258,53 +315,330 @@ export async function parseExcelCatalog(file: File): Promise<ParsedCatalogProduc
 
 // ---------- HTML (formato Pluggar) ----------
 
-export function parseHtmlCatalog(html: string): ParsedCatalogProduct[] {
-  const results: ParsedCatalogProduct[] = [];
-  const productBlocks = html.split(/<tr[^>]*class=["'](?:even|odd)["'][^>]*>/i);
+const BLOCK_TAGS = new Set([
+  'P', 'DIV', 'TR', 'TD', 'TH', 'LI', 'BR', 'HR',
+  'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER'
+]);
 
-  productBlocks.forEach(block => {
-    const skuMatch = block.match(/SKU:\s*([A-Z0-9-]+)/i);
-    if (!skuMatch) return;
+function getStructuredLines(root: Element): string[] {
+  const chunks: string[] = [];
 
-    const qtdMatch = block.match(/Disponível:\s*(\d+)/i);
-    const barcodeMatch = block.match(/Cod\.Barras:\s*(\d+)/i);
-    const nomeMatch = block.match(/<p[^>]*class=["']bold font-size-14 pull-left["'][^>]*>([^<]+)<\/p>/i) ||
-                      block.match(/<a[^>]*>([^<]+)<\/a>/i) ||
-                      block.match(/<span[^>]*class=["']product-name["'][^>]*>([^<]+)<\/span>/i);
-    const unidadeMatch = block.match(/Unidade:\s*([A-Z]+)/i);
-    const precoPadraoMatch = block.match(/Padrão<\/p>\s*<p[^>]*>\s*R\$\s*([\d.,]+)/i) || block.match(/R\$\s*([\d.,]+)/i);
-    const precoTabela4Match = block.match(/TABELA 4<\/p>\s*<p[^>]*>\s*R\$\s*([\d.,]+)/i);
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      chunks.push(node.textContent || '');
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
 
-    const sku = skuMatch[1].trim().toUpperCase();
-    const nome = nomeMatch ? nomeMatch[1].trim() : '';
-    const unidade = unidadeMatch ? unidadeMatch[1].trim().toUpperCase() : 'UN';
-    const { qtdBox, multiploVenda } = extractQtdBoxAndMultiplo(nome);
-    const estoque = qtdMatch ? parseInt(qtdMatch[1], 10) : undefined;
+    const el = node as Element;
+    const tag = el.tagName.toUpperCase();
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
 
-    let precoUnitario = precoPadraoMatch ? parseNumber(precoPadraoMatch[1]) : 0;
-    let precoBox = precoTabela4Match ? parseNumber(precoTabela4Match[1]) : 0;
-    const vendaSomenteBox = unidade === 'BX';
-    if (vendaSomenteBox) {
-      precoBox = precoPadraoMatch ? parseNumber(precoPadraoMatch[1]) : 0;
-      if (precoBox) precoUnitario = precoBox / (qtdBox || 1);
+    const isBlock = BLOCK_TAGS.has(tag);
+    if (isBlock) chunks.push('\n');
+    for (let i = 0; i < el.childNodes.length; i++) {
+      walk(el.childNodes[i]);
+    }
+    if (isBlock) chunks.push('\n');
+  };
+
+  walk(root);
+
+  return chunks
+    .join('')
+    .replace(/\u00a0/g, ' ')
+    .split('\n')
+    .map(line => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+}
+
+function extractLabeledPrice(lines: string[], rowEl: Element | null, labelRegex: RegExp): number | undefined {
+  // 1. Procura nos elementos do DOM (ex: <p>Padrão</p><p>R$ 12,50</p> ou <td>Padrão</td><td>R$ 12,50</td>)
+  if (rowEl) {
+    const candidates = Array.from(rowEl.querySelectorAll('p, td, th, div, span, strong, b, label'));
+    for (const el of candidates) {
+      const ownText = (el.textContent || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+      if (labelRegex.test(ownText)) {
+        const inlineMoney = ownText.match(/R\$\s*([\d.,]+)/i);
+        if (inlineMoney) return parseNumber(inlineMoney[1]);
+
+        const nextEl = el.nextElementSibling;
+        if (nextEl) {
+          const nextText = (nextEl.textContent || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+          const nextMoney = nextText.match(/R\$\s*([\d.,]+)/i);
+          if (nextMoney) return parseNumber(nextMoney[1]);
+        }
+      }
+    }
+  }
+
+  // 2. Procura nas linhas extraídas (mesma linha ou linha imediatamente seguinte)
+  for (let i = 0; i < lines.length; i++) {
+    if (labelRegex.test(lines[i])) {
+      const sameLine = lines[i].match(/R\$\s*([\d.,]+)/i);
+      if (sameLine) return parseNumber(sameLine[1]);
+      if (i + 1 < lines.length) {
+        const nextLine = lines[i + 1].match(/R\$\s*([\d.,]+)/i);
+        if (nextLine) return parseNumber(nextLine[1]);
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function extractProductFromHtmlBlock(rowEl: Element | null, rawHtmlFallback?: string): ParsedCatalogProduct | null {
+  let lines: string[] = [];
+  if (rowEl) {
+    lines = getStructuredLines(rowEl);
+  } else if (rawHtmlFallback) {
+    const clean = decodeHtmlEntities(
+      rawHtmlFallback
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace(/<style[\s\S]*?<\/style>/gi, '')
+        .replace(/<(?:br|\/p|\/div|\/td|\/th|\/li|\/tr)[^>]*>/gi, '\n')
+        .replace(/<[^>]+>/g, ' ')
+    );
+    lines = clean
+      .replace(/\u00a0/g, ' ')
+      .split('\n')
+      .map(l => l.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+  }
+
+  if (lines.length === 0) return null;
+  const joinedText = lines.join('\n');
+
+  // SKU (aceita letras, números, ponto, traço, barra e underline)
+  const skuMatch =
+    joinedText.match(/\bSKU\s*:\s*\n?\s*([A-Z0-9._\-\/]+)/i) ||
+    joinedText.match(/\bC[oó]d(?:igo)?\s*:\s*\n?\s*([A-Z0-9._\-\/]+)/i);
+  if (!skuMatch) return null;
+
+  const sku = skuMatch[1].replace(/[.,:;]+$/, '').trim().toUpperCase();
+  if (!sku || sku === 'SKU' || sku === 'UNDEFINED' || sku === 'NULL') return null;
+
+  // Quantidade em estoque (Disponível / Estoque / Saldo, incluindo negativos e separadores de milhar)
+  const qtdMatch = joinedText.match(
+    /(?:Dispon[ií]vel|Estoque(?:\s+Atual)?|Saldo(?:\s+Dispon[ií]vel)?|Qtd\.?\s*Dispon[ií]vel)\s*:?\s*\n?\s*(-?\s*\d+(?:[.,]\d+)*)/i
+  );
+  let estoque: number | undefined = qtdMatch ? parseStockQuantity(qtdMatch[1]) : undefined;
+  if (estoque === undefined && /\b(?:Indispon[ií]vel|Sem\s+estoque|Esgotado)\b/i.test(joinedText)) {
+    estoque = 0;
+  }
+
+  // Código de barras
+  const barcodeMatch = joinedText.match(
+    /(?:Cod\.?\s*Barras?|C[oó]d\.?\s*(?:de\s*)?Barras?|EAN|GTIN)\s*:?\s*\n?\s*(\d{8,14})/i
+  );
+
+  // Unidade
+  const unidadeMatch = joinedText.match(/\bUnidade\s*:?\s*\n?\s*([A-Z0-9]+)/i);
+  const unidade = unidadeMatch ? unidadeMatch[1].trim().toUpperCase() : 'UN';
+
+  // Nome do produto
+  let nome = '';
+  if (rowEl) {
+    const nameSelectors = [
+      'p.bold.font-size-14.pull-left',
+      'p.pull-left.bold',
+      '.product-name',
+      '[class*="product-name"]',
+    ];
+    for (const sel of nameSelectors) {
+      const el = rowEl.querySelector(sel);
+      const txt = el?.textContent?.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+      if (txt && !/^(?:SKU|Cod\.?\s*Barras|Dispon[ií]vel|Unidade|R\$)/i.test(txt)) {
+        nome = txt;
+        break;
+      }
     }
 
-    results.push({
-      sku,
-      nome: decodeHtmlEntities(nome || `Produto ${sku}`),
-      barcode: barcodeMatch ? barcodeMatch[1].trim() : undefined,
-      preco_unitario: precoUnitario,
-      preco_box: precoBox,
-      qtd_box: qtdBox,
-      unidade,
-      multiplo_venda: multiploVenda,
-      estoque,
-      status_estoque: statusFromQtd(estoque),
-      source: 'html',
-    });
-  });
+    if (!nome) {
+      const links = Array.from(rowEl.querySelectorAll('a'));
+      for (const a of links) {
+        const txt = a.textContent?.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim() || '';
+        if (
+          txt.length >= 3 &&
+          !/^(?:editar|excluir|remover|deletar|detalhes|ver|visualizar|alterar|ações)$/i.test(txt) &&
+          !/^(?:SKU|Cod\.?\s*Barras|Dispon[ií]vel|Unidade|R\$)/i.test(txt)
+        ) {
+          nome = txt;
+          break;
+        }
+      }
+    }
+  }
 
-  return results;
+  if (!nome) {
+    for (const line of lines) {
+      if (
+        line.length >= 3 &&
+        !/^(?:SKU|C[oó]d\.?\s*Barras?|Dispon[ií]vel|Estoque|Saldo|Unidade|Padr[ãa]o|Pre[çc]o|Valor|TABELA|Custo|Atacado|R\$|\d+(?:[.,]\d+)?$)/i.test(line) &&
+        !/^(?:editar|excluir|remover|detalhes|ver|visualizar|alterar)$/i.test(line)
+      ) {
+        nome = line;
+        break;
+      }
+    }
+  }
+
+  nome = decodeHtmlEntities(nome.trim());
+
+  // Preços: Padrão e TABELA 4
+  let precoPadrao = extractLabeledPrice(
+    lines,
+    rowEl,
+    /^(?:Pre[çc]o\s*|Valor\s*|Tabela\s*)?Padr[ãa]o\b/i
+  );
+  const precoTabela4 = extractLabeledPrice(lines, rowEl, /\bTABELA\s*4\b/i);
+
+  // Fallback seguro para preço padrão: pega primeiro R$ que não esteja claramente em linha de Custo / outra tabela / box
+  if (precoPadrao === undefined) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const moneyMatch = line.match(/R\$\s*([\d.,]+)/i);
+      if (!moneyMatch) continue;
+      const prevLine = i > 0 ? lines[i - 1] : '';
+      const context = `${prevLine} ${line}`;
+      if (/\b(?:Custo|Compra|TABELA\s*[23456]|Atacado|Box|Promo)\b/i.test(context)) continue;
+      precoPadrao = parseNumber(moneyMatch[1]);
+      break;
+    }
+  }
+
+  const { qtdBox, multiploVenda } = extractQtdBoxAndMultiplo(nome);
+  const vendaSomenteBox = unidade === 'BX';
+
+  let precoUnitario = precoPadrao ?? 0;
+  let precoBox = precoTabela4 ?? 0;
+
+  if (vendaSomenteBox && precoPadrao !== undefined) {
+    precoBox = precoPadrao;
+    precoUnitario = qtdBox > 0 ? precoBox / qtdBox : precoBox;
+  }
+
+  return {
+    sku,
+    nome: nome || `Produto ${sku}`,
+    barcode: barcodeMatch ? barcodeMatch[1].trim() : undefined,
+    preco_unitario: precoUnitario,
+    preco_box: precoBox,
+    qtd_box: qtdBox,
+    unidade,
+    multiplo_venda: multiploVenda,
+    estoque,
+    status_estoque: statusFromQtd(estoque),
+    source: 'html',
+    has_explicit_price: precoPadrao !== undefined,
+    raw_preco_padrao: precoPadrao,
+    raw_preco_tabela4: precoTabela4,
+  };
+}
+
+export function parseHtmlCatalog(html: string): ParsedCatalogProduct[] {
+  const bySku = new Map<string, ParsedCatalogProduct>();
+
+  const registerProduct = (prod: ParsedCatalogProduct | null) => {
+    if (!prod) return;
+    const prev = bySku.get(prod.sku);
+    if (!prev) {
+      bySku.set(prod.sku, prod);
+      return;
+    }
+    // Se o SKU aparecer duplicado (ex: linha responsiva), mantém o registro mais completo
+    bySku.set(prod.sku, {
+      ...prev,
+      nome: prev.nome.startsWith('Produto ') && !prod.nome.startsWith('Produto ') ? prod.nome : prev.nome,
+      barcode: prev.barcode || prod.barcode,
+      estoque: prod.estoque !== undefined ? Math.max(prev.estoque ?? 0, prod.estoque) : prev.estoque,
+      status_estoque: statusFromQtd(
+        prod.estoque !== undefined ? Math.max(prev.estoque ?? 0, prod.estoque) : prev.estoque
+      ),
+      preco_unitario: prev.has_explicit_price ? prev.preco_unitario : prod.preco_unitario,
+      preco_box: prev.preco_box > 0 ? prev.preco_box : prod.preco_box,
+      has_explicit_price: prev.has_explicit_price || prod.has_explicit_price,
+      raw_preco_padrao: prev.raw_preco_padrao ?? prod.raw_preco_padrao,
+      raw_preco_tabela4: prev.raw_preco_tabela4 ?? prod.raw_preco_tabela4,
+    });
+  };
+
+  if (typeof DOMParser !== 'undefined') {
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(html, 'text/html');
+
+      const allTrs = Array.from(doc.querySelectorAll('tr'));
+      const skuPattern = /\b(?:SKU|C[oó]d(?:igo)?)\s*:/i;
+
+      // Seleciona apenas <tr> folha que contenham SKU (evita <tr> container que engloba sub-tabelas)
+      const productTrs = allTrs.filter(tr => {
+        const txt = tr.textContent || '';
+        if (!skuPattern.test(txt)) return false;
+        const nestedTrWithSku = Array.from(tr.querySelectorAll('tr')).some(
+          child => child !== tr && skuPattern.test(child.textContent || '')
+        );
+        return !nestedTrWithSku;
+      });
+
+      if (productTrs.length > 0) {
+        for (const tr of productTrs) {
+          // Suporte a DataTables responsivo: se a próxima <tr> for .child sem SKU, anexa seu conteúdo temporariamente
+          const next = tr.nextElementSibling;
+          let targetEl: Element = tr;
+          if (
+            next &&
+            next.tagName.toUpperCase() === 'TR' &&
+            next.classList.contains('child') &&
+            !skuPattern.test(next.textContent || '')
+          ) {
+            const wrapper = doc.createElement('div');
+            wrapper.appendChild(tr.cloneNode(true));
+            wrapper.appendChild(next.cloneNode(true));
+            targetEl = wrapper;
+          }
+          registerProduct(extractProductFromHtmlBlock(targetEl));
+        }
+      }
+
+      // Fallback para layouts baseados em cards/divs (sem <tr>)
+      if (bySku.size === 0) {
+        const candidateContainers = Array.from(doc.querySelectorAll('div, li, article, section')).filter(el => {
+          const txt = el.textContent || '';
+          if (!/\bSKU\s*:/i.test(txt)) return false;
+          const skuCount = (txt.match(/\bSKU\s*:/gi) || []).length;
+          return skuCount === 1;
+        });
+
+        for (const el of candidateContainers) {
+          // Ignora elementos pais que contêm um filho também candidato (pega o menor container completo)
+          const hasPrice = /R\$\s*[\d.,]+/i.test(el.textContent || '') || /Dispon[ií]vel\s*:/i.test(el.textContent || '');
+          if (!hasPrice) continue;
+          const childHasSame = Array.from(el.children).some(
+            c =>
+              /\bSKU\s*:/i.test(c.textContent || '') &&
+              (/R\$\s*[\d.,]+/i.test(c.textContent || '') || /Dispon[ií]vel\s*:/i.test(c.textContent || ''))
+          );
+          if (!childHasSame) {
+            registerProduct(extractProductFromHtmlBlock(el));
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('DOMParser falhou ao ler HTML, usando fallback regex:', err);
+    }
+  }
+
+  // Fallback final por split de <tr> caso DOMParser não tenha capturado nada
+  if (bySku.size === 0) {
+    const blocks = html.split(/<tr[^>]*>/i);
+    for (const block of blocks) {
+      if (!/\bSKU\s*:/i.test(block)) continue;
+      registerProduct(extractProductFromHtmlBlock(null, block));
+    }
+  }
+
+  return Array.from(bySku.values());
 }
 
 // ---------- PDF (texto bruto, sem IA) ----------
@@ -696,7 +1030,7 @@ export async function parseCatalogFile(file: File): Promise<ParsedCatalogProduct
     return parseExcelCatalog(file);
   }
   if (name.endsWith('.html') || name.endsWith('.htm')) {
-    const text = await file.text();
+    const text = await readFileTextSmart(file);
     return parseHtmlCatalog(text);
   }
   if (name.endsWith('.pdf')) {

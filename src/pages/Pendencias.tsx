@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import { supabase } from '../integrations/supabaseClient';
 import { Product, Category } from '../types';
 import { searchProductByImage } from '../services/aiService';
+import { fetchAllProductsPaged } from '../services/productService';
 import ProductFormModal from '../components/ProductFormModal';
 import { AlertTriangle, Edit, Check, X, Image as ImageIcon, Tag, Loader2, ChevronDown, Sparkles, Search, Filter, Mic, Camera } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -57,11 +58,8 @@ export default function Pendencias({ companyId, onRefresh }: { companyId: string
 
   async function fetchPendencies() {
     if (!supabase || companyId === null) return;
-    const { data, error } = await supabase
-      .from('products')
-      .select('*')
-      .eq('company_id', companyId);
-      
+    const { data, error } = await fetchAllProductsPaged(companyId);
+
     const { data: bData } = await supabase.from('brands').select('*').eq('company_id', companyId);
     
     if (error) {
@@ -107,9 +105,15 @@ export default function Pendencias({ companyId, onRefresh }: { companyId: string
 
   const handleDeleteAll = async () => {
     if (!supabase || products.length === 0 || !confirm(`Deseja realmente excluir TODOS os ${products.length} produtos pendentes?`)) return;
-    const { error } = await supabase.from('products').delete().in('id', products.map(p => p.id));
-    if (error) alert('Erro ao excluir todos: ' + error.message);
-    else fetchPendencies();
+    const ids = products.map(p => p.id);
+    for (let i = 0; i < ids.length; i += 100) {
+      const { error } = await supabase.from('products').delete().in('id', ids.slice(i, i + 100));
+      if (error) {
+        alert('Erro ao excluir todos: ' + error.message);
+        return;
+      }
+    }
+    fetchPendencies();
   };
 
   useEffect(() => {

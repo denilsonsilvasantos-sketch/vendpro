@@ -2,7 +2,8 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Upload, FileText, CheckCircle2, AlertCircle, Loader2, Image as ImageIcon, Trash2, Send, AlertTriangle, RefreshCw, ChevronDown, Sparkles, Database, Zap, Download, Printer } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { supabase } from '../integrations/supabaseClient';
-import { parseCatalogFile, ParsedCatalogProduct } from '../services/catalogParser';
+import { parseCatalogFile, parseHtmlCatalog, parseStockQuantity, readFileTextSmart, ParsedCatalogProduct } from '../services/catalogParser';
+import { fetchAllProductsPaged } from '../services/productService';
 import { Brand, Product } from '../types';
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
@@ -30,6 +31,13 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
   const [outOfStockSkus, setOutOfStockSkus] = useState<{ sku: string, nome: string }[]>([]);
   const [lastUnitsSkus, setLastUnitsSkus] = useState<{ sku: string, nome: string }[]>([]);
   const [showSyncReport, setShowSyncReport] = useState(false);
+  const [stockWipeConfirm, setStockWipeConfirm] = useState<{
+    fileCount: number;
+    activeCount: number;
+    outOfStockCount: number;
+    onKeepExisting: () => Promise<void>;
+    onZeroMissing: () => Promise<void>;
+  } | null>(null);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
   const [selectedCatalogBrands, setSelectedCatalogBrands] = useState<string[]>([]);
@@ -125,67 +133,6 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
 
   const removeFile = (index: number) => setUploadedFiles(prev => prev.filter((_, i) => i !== index));
 
-  const extractFromHtml = (html: string): any[] => {
-    const results: any[] = [];
-    // Regex para capturar SKU e Quantidade do formato Pluggar
-    // SKU: <p class="bold font-size-14 pull-right"> SKU: 10582</p>
-    // QTD: <p class="font-size-12"> <i class="fas fa-play-circle text-success mr-2"></i> Disponível: 25</p>
-    
-    const productBlocks = html.split(/<tr[^>]*class=["'](?:even|odd)["'][^>]*>/i);
-    
-    productBlocks.forEach(block => {
-      const skuMatch = block.match(/SKU:\s*([A-Z0-9-]+)/i);
-      const qtdMatch = block.match(/Disponível:\s*(\d+)/i);
-      // Barcode: <p class="font-size-12"><i class="fas fa-barcode mr-2"></i> Cod.Barras: 695581001502</p>
-      const barcodeMatch = block.match(/Cod\.Barras:\s*(\d+)/i);
-      // Nome: Geralmente em um link ou span antes do SKU
-      const nomeMatch = block.match(/<p[^>]*class=["']bold font-size-14 pull-left["'][^>]*>([^<]+)<\/p>/i) || 
-                        block.match(/<a[^>]*>([^<]+)<\/a>/i) || 
-                        block.match(/<span[^>]*class=["']product-name["'][^>]*>([^<]+)<\/span>/i);
-      
-      const unidadeMatch = block.match(/Unidade:\s*([A-Z]+)/i);
-      
-      // Preço Padrão (Unitário)
-      const precoPadraoMatch = block.match(/Padrão<\/p>\s*<p[^>]*>\s*R\$\s*([\d.,]+)/i) || block.match(/R\$\s*([\d.,]+)/i);
-      
-      // TABELA 4 (Desconto no Box ou Preço do Box)
-      const precoTabela4Match = block.match(/TABELA 4<\/p>\s*<p[^>]*>\s*R\$\s*([\d.,]+)/i);
-      
-      if (skuMatch && qtdMatch) {
-        const sku = skuMatch[1].trim().toUpperCase();
-        const nome = nomeMatch ? nomeMatch[1].trim() : '';
-        const unidade = unidadeMatch ? unidadeMatch[1].trim().toUpperCase() : 'UN';
-        const precoPadrao = precoPadraoMatch ? parseNumber(precoPadraoMatch[1]) : undefined;
-        const precoTabela4 = precoTabela4Match ? parseNumber(precoTabela4Match[1]) : undefined;
-        
-        // Extrai Qtd Box do nome (ex: BX C/12 ou (Emb C/12))
-        const qtdBoxMatch = nome.match(/BX\s*C\/(\d+)/i) || 
-                           nome.match(/C\/(\d+)/i) || 
-                           nome.match(/Emb\s*C\/(\d+)/i) ||
-                           nome.match(/(\d+)\s*un/i);
-        const qtdBox = qtdBoxMatch ? parseInt(qtdBoxMatch[1], 10) : 1;
-
-        // Extrai Multiplo do nome (ex: !4) ou variações
-        const multiploMatch = nome.match(/!(\d+)/) || nome.match(/Variação de (\d+) Modelos/i);
-        const multiploVenda = multiploMatch ? parseInt(multiploMatch[1], 10) : 1;
-
-        results.push({
-          sku,
-          barcode: barcodeMatch ? barcodeMatch[1].trim() : undefined,
-          qtd: parseInt(qtdMatch[1], 10),
-          nome,
-          unidade,
-          precoPadrao,
-          precoTabela4,
-          qtdBox,
-          multiploVenda
-        });
-      }
-    });
-    
-    return results;
-  };
-
   const processStockSync = async () => {
     if (!companyId || !selectedBrandId || uploadedFiles.length === 0 || !supabase) {
       setStatus({ type: 'error', message: 'Selecione uma marca e adicione o arquivo primeiro.' });
@@ -216,127 +163,195 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
 
       const file = uploadedFiles[0].file;
       const fileName = file.name.toLowerCase();
-      let syncData: any[] = [];
+      const syncMap = new Map<string, {
+        sku: string;
+        barcode?: string;
+        qtd: number;
+        hasExplicitStock: boolean;
+        nome?: string;
+        precoPadrao?: number;
+        precoTabela4?: number;
+        unidade: string;
+        qtdBox: number;
+        multiploVenda: number;
+      }>();
 
       if (fileName.endsWith('.html') || fileName.endsWith('.htm')) {
-        const text = await file.text();
-        syncData = extractFromHtml(text);
+        const text = await readFileTextSmart(file);
+        const parsedHtml = parseHtmlCatalog(text);
+        for (const p of parsedHtml) {
+          const sku = p.sku.toUpperCase().trim();
+          if (!sku) continue;
+          syncMap.set(sku, {
+            sku,
+            barcode: p.barcode,
+            qtd: p.estoque !== undefined ? p.estoque : 0,
+            hasExplicitStock: p.estoque !== undefined,
+            nome: p.nome,
+            precoPadrao: p.raw_preco_padrao !== undefined ? p.raw_preco_padrao : (p.has_explicit_price ? p.preco_unitario : undefined),
+            precoTabela4: p.raw_preco_tabela4,
+            unidade: p.unidade || 'UN',
+            qtdBox: p.qtd_box || 1,
+            multiploVenda: p.multiplo_venda || 1,
+          });
+        }
       } else {
         const data = await file.arrayBuffer();
         const workbook = XLSX.read(data);
         const jsonData = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]]);
         jsonData.forEach((row: any) => {
           const skuKey = Object.keys(row).find(k => /sku|codigo|cod|ref|referencia/i.test(k));
-          const qtdKey = Object.keys(row).find(k => /quantidade|qtd|estoque|stock|qnt|disponivel/i.test(k));
+          const qtdKey = Object.keys(row).find(k => /quantidade|qtd|estoque|stock|qnt|disponivel|saldo/i.test(k));
           const nomeKey = Object.keys(row).find(k => /nome|produto|descrição|description/i.test(k));
           const precoKey = Object.keys(row).find(k => /preço|preco|valor|price|unitario|padrao/i.test(k));
           const precoBoxKey = Object.keys(row).find(k => /box|tabela 4|tabela4/i.test(k));
           const unidadeKey = Object.keys(row).find(k => /unidade|un|tipo/i.test(k));
           const barcodeKey = Object.keys(row).find(k => /barcode|codigo de barras|código de barras|bar code|ean|cod\.barras|cod barras/i.test(k));
 
-          if (skuKey) {
+          if (skuKey && row[skuKey] !== undefined && row[skuKey] !== null) {
             const sku = String(row[skuKey]).trim().toUpperCase();
-            let barcode = barcodeKey ? String(row[barcodeKey]).trim() : undefined;
-            
+            if (!sku || sku === 'UNDEFINED' || sku === 'NULL') return;
+
+            let barcode = barcodeKey && row[barcodeKey] ? String(row[barcodeKey]).trim() : undefined;
             if (barcode && /cod\.barras:|cod barras:/i.test(barcode)) {
               barcode = barcode.replace(/cod\.barras:|cod barras:/i, '').trim();
             }
-            const nome = nomeKey ? String(row[nomeKey]).trim() : '';
-            const qtdBoxMatch = nome.match(/BX\s*C\/(\d+)/i) || nome.match(/C\/(\d+)/i) || nome.match(/Emb\s*C\/(\d+)/i);
+
+            const nome = nomeKey && row[nomeKey] ? String(row[nomeKey]).trim() : '';
+            const qtdBoxMatch =
+              nome.match(/BX\s*C\/\s*(\d+)/i) ||
+              nome.match(/CX\s*C\/\s*(\d+)/i) ||
+              nome.match(/Emb\.?\s*C\/\s*(\d+)/i) ||
+              nome.match(/C\/\s*(\d+)/i);
             const multiploMatch = nome.match(/!(\d+)/) || nome.match(/Variação de (\d+) Modelos/i);
             const multiploVenda = multiploMatch ? parseInt(multiploMatch[1], 10) : 1;
-            
-            if (sku) syncData.push({ 
-              sku, 
-              barcode,
-              qtd: parseNumber(qtdKey ? row[qtdKey] : 0, 0),
-              nome: nome || undefined,
-              precoPadrao: precoKey ? parseNumber(row[precoKey]) : undefined,
-              precoTabela4: precoBoxKey ? parseNumber(row[precoBoxKey]) : undefined,
-              unidade: unidadeKey ? String(row[unidadeKey]).trim().toUpperCase() : 'UN',
-              qtdBox: qtdBoxMatch ? parseInt(qtdBoxMatch[1], 10) : 1,
-              multiploVenda
+
+            let parsedQtd = 0;
+            const hasExplicitStock = Boolean(qtdKey && row[qtdKey] !== undefined && row[qtdKey] !== '');
+            if (hasExplicitStock && qtdKey) {
+              const rawCell = row[qtdKey];
+              if (typeof rawCell === 'number') {
+                parsedQtd = rawCell <= 0 ? 0 : Math.round(rawCell);
+              } else {
+                const parsedStr = parseStockQuantity(String(rawCell));
+                parsedQtd = parsedStr !== undefined ? parsedStr : Math.max(0, Math.round(parseNumber(rawCell, 0)));
+              }
+            }
+
+            const prev = syncMap.get(sku);
+            syncMap.set(sku, {
+              sku,
+              barcode: barcode || prev?.barcode,
+              qtd: prev ? Math.max(prev.qtd, parsedQtd) : parsedQtd,
+              hasExplicitStock: hasExplicitStock || Boolean(prev?.hasExplicitStock),
+              nome: nome || prev?.nome,
+              precoPadrao: precoKey ? parseNumber(row[precoKey]) : prev?.precoPadrao,
+              precoTabela4: precoBoxKey ? parseNumber(row[precoBoxKey]) : prev?.precoTabela4,
+              unidade: unidadeKey ? String(row[unidadeKey]).trim().toUpperCase() : (prev?.unidade || 'UN'),
+              qtdBox: qtdBoxMatch ? parseInt(qtdBoxMatch[1], 10) : (prev?.qtdBox || 1),
+              multiploVenda: multiploVenda > 1 ? multiploVenda : (prev?.multiploVenda || 1),
             });
           }
         });
       }
 
+      const syncData = Array.from(syncMap.values());
       if (syncData.length === 0) throw new Error('Não foi possível identificar produtos no arquivo.');
-      
-      const { data: existingProducts } = await supabase.from('products').select('id, sku, nome, status_estoque, estoque, preco_unitario, preco_box, venda_somente_box, has_box_discount, is_last_units, qtd_box, multiplo_venda, barcode').eq('company_id', companyId).eq('brand_id', selectedBrandId);
-      if (!existingProducts) throw new Error('Erro ao buscar produtos.');
-      
-      const existingMap = new Map(existingProducts.map(p => [p.sku.toUpperCase().trim(), p]));
-      const fileSkus = new Set(syncData.map(d => d.sku));
-      const updates: any[] = [];
+
+      // Busca TODOS os produtos existentes da marca de forma paginada (evita limite de 1000 linhas do Supabase)
+      const { data: existingProducts, error: fetchError } = await fetchAllProductsPaged(companyId, {
+        brandId: selectedBrandId,
+        select: 'id, sku, nome, status_estoque, estoque, preco_unitario, preco_box, venda_somente_box, has_box_discount, is_last_units, qtd_box, multiplo_venda, barcode',
+      });
+      if (fetchError || !existingProducts) {
+        throw new Error(`Erro ao buscar produtos: ${fetchError?.message || 'falha desconhecida'}`);
+      }
+
+      const existingMap = new Map<string, any>();
+      const existingNoDotsMap = new Map<string, any>();
+      for (const p of existingProducts) {
+        const skuClean = p.sku.toUpperCase().trim();
+        existingMap.set(skuClean, p);
+        const skuNoDots = skuClean.replace(/\./g, '');
+        if (!existingNoDotsMap.has(skuNoDots)) {
+          existingNoDotsMap.set(skuNoDots, p);
+        }
+      }
+
+      const matchedUpdatesMap = new Map<string, any>();
+      const matchedExistingIds = new Set<string>();
       const unregistered: { sku: string, qtd: number }[] = [];
       const newProductsToInsert: any[] = [];
       const newOutOfStock: { sku: string, nome: string }[] = [];
       const newLastUnits: { sku: string, nome: string }[] = [];
 
       for (const d of syncData) {
-        const existing = existingMap.get(d.sku);
+        const skuClean = d.sku.toUpperCase().trim();
+        const skuNoDots = skuClean.replace(/\./g, '');
+        const existing = existingMap.get(skuClean) || existingNoDotsMap.get(skuNoDots);
+
         if (existing) {
-          const newStatus = d.qtd === 0 ? 'esgotado' : d.qtd < 10 ? 'ultimas' : 'normal';
-          const isLastUnits = d.qtd > 0 && d.qtd < 10;
-          
-          const nameChanged = d.nome && d.nome !== existing.nome;
-          
+          matchedExistingIds.add(existing.id);
+
+          const effectiveQtd = d.hasExplicitStock ? d.qtd : (existing.estoque ?? 0);
+          const newStatus = effectiveQtd <= 0 ? 'esgotado' : effectiveQtd < 10 ? 'ultimas' : 'normal';
+          const isLastUnits = effectiveQtd > 0 && effectiveQtd < 10;
+
+          const nameChanged = Boolean(d.nome && !d.nome.startsWith('Produto ') && d.nome !== existing.nome);
+          const effectiveQtdBox = (existing.qtd_box && existing.qtd_box > 1) ? existing.qtd_box : (d.qtdBox || existing.qtd_box || 1);
+          const effectiveMultiplo = (existing.multiplo_venda && existing.multiplo_venda > 1)
+            ? existing.multiplo_venda
+            : ((d.multiploVenda && d.multiploVenda > 1) ? d.multiploVenda : (existing.multiplo_venda || 1));
+
           // Lógica de Preço e Flags
           let precoUnitario = d.precoPadrao;
           let precoBox = d.precoTabela4 !== undefined ? d.precoTabela4 : existing.preco_box;
-          let vendaSomenteBox = d.unidade === 'BX';
-          let hasBoxDiscount = d.precoTabela4 !== undefined && 
-                               d.unidade === 'UN' && 
-                               d.precoTabela4 > 0 && 
+          const vendaSomenteBox = d.unidade === 'BX';
+          const hasBoxDiscount = d.precoTabela4 !== undefined &&
+                               d.unidade === 'UN' &&
+                               d.precoTabela4 > 0 &&
                                Math.abs(d.precoTabela4 - (precoUnitario || 0)) > 0.01;
-          
+
           // Se for venda somente box, o preço padrão do arquivo é o preço do box
-          if (vendaSomenteBox) {
+          if (vendaSomenteBox && d.precoPadrao !== undefined) {
             precoBox = d.precoPadrao;
-            // O preço unitário no banco deve ser o preço do box dividido pela quantidade
-            if (precoBox !== undefined) {
-              precoUnitario = precoBox / (d.qtdBox || 1);
-            }
+            precoUnitario = precoBox / (effectiveQtdBox || 1);
           }
 
-          const priceChanged = (precoUnitario !== undefined && Math.abs(precoUnitario - (existing.preco_unitario || 0)) > 0.001) || 
+          const priceChanged = (precoUnitario !== undefined && Math.abs(precoUnitario - (existing.preco_unitario || 0)) > 0.001) ||
                                (precoBox !== undefined && Math.abs(precoBox - (existing.preco_box || 0)) > 0.001);
-          
-          const flagsChanged = vendaSomenteBox !== existing.venda_somente_box || 
+
+          const flagsChanged = vendaSomenteBox !== existing.venda_somente_box ||
                                hasBoxDiscount !== existing.has_box_discount ||
                                isLastUnits !== existing.is_last_units ||
-                               (d.qtdBox !== undefined && d.qtdBox !== existing.qtd_box) ||
-                               (d.multiploVenda !== undefined && d.multiploVenda > 1 && d.multiploVenda !== existing.multiplo_venda) ||
+                               effectiveQtdBox !== (existing.qtd_box || 1) ||
+                               effectiveMultiplo !== (existing.multiplo_venda || 1) ||
                                (d.barcode !== undefined && d.barcode !== existing.barcode);
 
-          if (existing.status_estoque !== newStatus || existing.estoque !== d.qtd || nameChanged || priceChanged || flagsChanged) {
-            const updateObj: any = { 
-              id: existing.id, 
-              status_estoque: newStatus, 
-              estoque: d.qtd,
+          if (existing.status_estoque !== newStatus || existing.estoque !== effectiveQtd || nameChanged || priceChanged || flagsChanged) {
+            const updateObj: any = {
+              id: existing.id,
+              status_estoque: newStatus,
+              estoque: effectiveQtd,
               venda_somente_box: vendaSomenteBox,
               has_box_discount: hasBoxDiscount,
               is_last_units: isLastUnits,
-              // Preserve existing values if they are > 1, otherwise use file data or existing
-              qtd_box: (existing.qtd_box && existing.qtd_box > 1) ? existing.qtd_box : (d.qtdBox || existing.qtd_box || 1),
-              multiplo_venda: (existing.multiplo_venda && existing.multiplo_venda > 1) ? existing.multiplo_venda : ((d.multiploVenda && d.multiploVenda > 1) ? d.multiploVenda : (existing.multiplo_venda || 1))
+              qtd_box: effectiveQtdBox,
+              multiplo_venda: effectiveMultiplo
             };
             if (nameChanged) updateObj.nome = d.nome;
             if (precoUnitario !== undefined) updateObj.preco_unitario = precoUnitario;
             if (precoBox !== undefined) updateObj.preco_box = precoBox;
             if (d.barcode !== undefined && d.barcode !== existing.barcode) updateObj.barcode = d.barcode;
-            
-            updates.push(updateObj);
+
+            matchedUpdatesMap.set(existing.id, updateObj);
             if (newStatus === 'esgotado') newOutOfStock.push({ sku: existing.sku, nome: existing.nome });
             else if (newStatus === 'ultimas') newLastUnits.push({ sku: existing.sku, nome: existing.nome });
           }
         } else {
-          unregistered.push(d);
+          unregistered.push({ sku: d.sku, qtd: d.qtd });
 
-          // Cadastra automaticamente o produto novo, sem categoria/imagem
-          // (fica pendente de revisão em Pendências até o usuário completar)
-          const newStatus = d.qtd === 0 ? 'esgotado' : d.qtd < 10 ? 'ultimas' : 'normal';
+          const newStatus = d.qtd <= 0 ? 'esgotado' : d.qtd < 10 ? 'ultimas' : 'normal';
           const isLastUnits = d.qtd > 0 && d.qtd < 10;
           let precoUnitario = d.precoPadrao || 0;
           let precoBox = d.precoTabela4 !== undefined ? d.precoTabela4 : 0;
@@ -373,45 +388,132 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
         }
       }
 
-      // Produtos que estão no banco mas não no arquivo (marcar como esgotado se for semanal/completo)
-      // Por enquanto mantemos a lógica de marcar como esgotado o que sumiu do arquivo
+      const missingUpdates: any[] = [];
+      const missingOutOfStock: { sku: string, nome: string }[] = [];
       for (const p of existingProducts) {
-        if (!fileSkus.has(p.sku.toUpperCase().trim()) && p.status_estoque !== 'esgotado') {
-          updates.push({ id: p.id, status_estoque: 'esgotado', estoque: 0 });
-          newOutOfStock.push({ sku: p.sku, nome: p.nome });
+        if (!matchedExistingIds.has(p.id) && (p.status_estoque !== 'esgotado' || (p.estoque ?? 0) !== 0)) {
+          missingUpdates.push({ id: p.id, status_estoque: 'esgotado', estoque: 0 });
+          missingOutOfStock.push({ sku: p.sku, nome: p.nome });
         }
       }
 
-      if (updates.length > 0) {
-        const batchSize = 20;
-        for (let i = 0; i < updates.length; i += batchSize) {
-          await Promise.all(updates.slice(i, i + batchSize).map(u => {
-            const { id, ...data } = u;
-            return supabase!.from('products').update(data).eq('id', id);
-          }));
-          setProgress(Math.round(((i + Math.min(batchSize, updates.length - i)) / updates.length) * 100));
-        }
-      }
+      const applyChanges = async (zeroMissing: boolean) => {
+        const finalUpdates = zeroMissing
+          ? [...Array.from(matchedUpdatesMap.values()), ...missingUpdates]
+          : Array.from(matchedUpdatesMap.values());
+        const finalOutOfStock = zeroMissing
+          ? [...newOutOfStock, ...missingOutOfStock]
+          : newOutOfStock;
 
-      let insertedCount = 0;
-      if (newProductsToInsert.length > 0) {
-        const batchSize = 20;
-        for (let i = 0; i < newProductsToInsert.length; i += batchSize) {
-          const { error: insertError } = await supabase.from('products').insert(newProductsToInsert.slice(i, i + batchSize));
-          if (insertError) {
-            console.error('Erro ao cadastrar produtos novos automaticamente:', insertError);
-          } else {
-            insertedCount += Math.min(batchSize, newProductsToInsert.length - i);
+        let updatedCount = 0;
+        let updateErrors = 0;
+        if (finalUpdates.length > 0) {
+          const batchSize = 20;
+          for (let i = 0; i < finalUpdates.length; i += batchSize) {
+            const batch = finalUpdates.slice(i, i + batchSize);
+            const results = await Promise.all(batch.map(u => {
+              const { id, ...data } = u;
+              return supabase!.from('products').update(data).eq('id', id);
+            }));
+
+            for (let j = 0; j < results.length; j++) {
+              if (results[j].error) {
+                // Retry individual uma vez
+                const { id, ...data } = batch[j];
+                const retry = await supabase!.from('products').update(data).eq('id', id);
+                if (retry.error) {
+                  updateErrors++;
+                  console.error('Erro ao atualizar produto:', id, retry.error);
+                } else {
+                  updatedCount++;
+                }
+              } else {
+                updatedCount++;
+              }
+            }
+            setProgress(Math.round(((i + batch.length) / finalUpdates.length) * 100));
           }
         }
+
+        let insertedCount = 0;
+        let insertErrorCount = 0;
+        if (newProductsToInsert.length > 0) {
+          const batchSize = 20;
+          for (let i = 0; i < newProductsToInsert.length; i += batchSize) {
+            const batch = newProductsToInsert.slice(i, i + batchSize);
+            const { error: insertError } = await supabase!.from('products').insert(batch);
+            if (!insertError) {
+              insertedCount += batch.length;
+            } else {
+              console.warn('Lote de inserção falhou, tentando item a item:', insertError.message);
+              for (const item of batch) {
+                const { error: singleErr } = await supabase!.from('products').insert([item]);
+                if (!singleErr) {
+                  insertedCount++;
+                } else if (singleErr.code === '23505') {
+                  // Conflito de SKU já existente no banco: atualiza em vez de descartar
+                  const { error: fallbackUpdErr } = await supabase!
+                    .from('products')
+                    .update({
+                      status_estoque: item.status_estoque,
+                      estoque: item.estoque,
+                      preco_unitario: item.preco_unitario,
+                      preco_box: item.preco_box,
+                      venda_somente_box: item.venda_somente_box,
+                      has_box_discount: item.has_box_discount,
+                      is_last_units: item.is_last_units,
+                      nome: item.nome,
+                    })
+                    .eq('company_id', companyId)
+                    .eq('brand_id', selectedBrandId)
+                    .eq('sku', item.sku);
+                  if (!fallbackUpdErr) updatedCount++;
+                  else insertErrorCount++;
+                } else {
+                  insertErrorCount++;
+                  console.error('Erro ao inserir produto:', item.sku, singleErr);
+                }
+              }
+            }
+          }
+        }
+
+        setUnregisteredSkus(unregistered);
+        setOutOfStockSkus(finalOutOfStock);
+        setLastUnitsSkus(newLastUnits);
+        if (unregistered.length > 0) setShowUnregisteredAlert(true);
+        else setShowSyncReport(true);
+
+        setIsUploading(false);
+        setUploadedFiles([]);
+        const insertedMsg = insertedCount > 0 ? ` ${insertedCount} novos cadastrados (Pendências).` : '';
+        const errMsg = (updateErrors + insertErrorCount) > 0 ? ` (${updateErrors + insertErrorCount} falharam ao salvar).` : '';
+        setStatus({
+          type: (updateErrors + insertErrorCount) > 0 ? 'warning' : 'success',
+          message: `Sincronização concluída! ${syncData.length} lidos do arquivo, ${updatedCount} atualizados.${insertedMsg}${errMsg}`
+        });
+        if (onRefresh) onRefresh();
+      };
+
+      const activeExistingCount = existingProducts.filter(p => p.status_estoque !== 'esgotado').length;
+      if (activeExistingCount >= 20 && missingUpdates.length / activeExistingCount >= 0.85) {
+        setStockWipeConfirm({
+          fileCount: syncData.length,
+          activeCount: activeExistingCount,
+          outOfStockCount: missingUpdates.length,
+          onKeepExisting: async () => {
+            setStockWipeConfirm(null);
+            await applyChanges(false);
+          },
+          onZeroMissing: async () => {
+            setStockWipeConfirm(null);
+            await applyChanges(true);
+          },
+        });
+        return;
       }
 
-      setUnregisteredSkus(unregistered); setOutOfStockSkus(newOutOfStock); setLastUnitsSkus(newLastUnits);
-      if (unregistered.length > 0) setShowUnregisteredAlert(true); else setShowSyncReport(true);
-      setIsUploading(false); setUploadedFiles([]);
-      const insertedMsg = insertedCount > 0 ? ` ${insertedCount} produtos novos cadastrados automaticamente (aguardando imagem/categoria em Pendências).` : '';
-      setStatus({ type: 'success', message: `Sincronização concluída! ${updates.length} produtos atualizados.${insertedMsg}` });
-      if (onRefresh) onRefresh();
+      await applyChanges(true);
     } catch (error: any) {
       setIsUploading(false);
       setStatus({ type: 'error', message: `Erro: ${error.message}` });
@@ -450,11 +552,11 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
       const { data: initialCategories } = await supabase.from('categories').select('id, nome').eq('company_id', companyId).eq('brand_id', selectedBrandId);
       let categories: { id: string, nome: string }[] = (initialCategories || []).map(c => ({ id: String(c.id), nome: c.nome }));
 
-      // Buscando todos os produtos da marca em memória para otimizar a performance e dar suporte completo a variações de SKU
-      const { data: brandProducts } = await supabase.from('products')
-        .select('id, nome, preco_unitario, imagem, sku, barcode')
-        .eq('company_id', companyId)
-        .eq('brand_id', selectedBrandId);
+      // Buscando TODOS os produtos da marca de forma paginada (evita limite de 1000 linhas)
+      const { data: brandProducts } = await fetchAllProductsPaged(companyId, {
+        brandId: selectedBrandId,
+        select: 'id, nome, preco_unitario, preco_box, imagem, sku, barcode, category_id, estoque',
+      });
 
       const brandProductsList = brandProducts ? [...brandProducts] : [];
       const productsMap = new Map<string, any>();
@@ -462,12 +564,13 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
         const skuClean = p.sku.toUpperCase().trim();
         productsMap.set(skuClean, p);
         const skuNoDots = skuClean.replace(/\./g, '');
-        if (skuNoDots !== skuClean) {
+        if (skuNoDots !== skuClean && !productsMap.has(skuNoDots)) {
           productsMap.set(skuNoDots, p);
         }
       }
 
-      const processedSkus: string[] = [];
+      const processedSkus = new Set<string>();
+      const matchedExistingIds = new Set<string>();
       let totalProducts = 0;
       let lowConfidenceCount = 0;
 
@@ -504,10 +607,11 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
 
         for (const extracted of extractedProducts) {
           const sku = extracted.sku;
-          processedSkus.push(sku);
-
           const skuUpper = sku.toUpperCase().trim();
           const skuNoDots = skuUpper.replace(/\./g, '');
+          processedSkus.add(skuUpper);
+          processedSkus.add(skuNoDots);
+
           let existing = productsMap.get(skuUpper) || productsMap.get(skuNoDots);
 
           if (!existing) {
@@ -516,6 +620,8 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
               return pSkuClean.replace(/\./g, '') === skuNoDots;
             });
           }
+
+          if (existing?.id) matchedExistingIds.add(existing.id);
 
           const targetSku = existing ? existing.sku : sku;
 
@@ -536,9 +642,13 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
             const foundCat = categories.find(c => c.nome.toLowerCase() === extracted.category_name!.toLowerCase());
             if (foundCat) categoriaId = foundCat.id;
           }
+          if (!categoriaId && existing?.category_id) {
+            categoriaId = existing.category_id;
+          }
 
           const vendaSomenteBox = extracted.unidade === 'BX';
-          const hasBoxDiscount = !vendaSomenteBox && extracted.preco_box > 0 && Math.abs(extracted.preco_box - extracted.preco_unitario) > 0.01;
+          const effectiveBoxPrice = extracted.preco_box > 0 ? extracted.preco_box : (existing?.preco_box || 0);
+          const hasBoxDiscount = !vendaSomenteBox && effectiveBoxPrice > 0 && Math.abs(effectiveBoxPrice - extracted.preco_unitario) > 0.01;
 
           if (extracted.low_confidence) lowConfidenceCount++;
 
@@ -548,7 +658,7 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
             sku: targetSku,
             nome: extracted.nome,
             preco_unitario: extracted.preco_unitario,
-            preco_box: extracted.preco_box,
+            preco_box: effectiveBoxPrice,
             qtd_box: extracted.qtd_box,
             venda_somente_box: vendaSomenteBox,
             has_box_discount: hasBoxDiscount,
@@ -561,13 +671,22 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
             barcode: extracted.barcode || null,
           };
 
+          if (extracted.estoque !== undefined) {
+            productData.estoque = extracted.estoque;
+          } else if (existing?.estoque !== undefined && existing?.estoque !== null) {
+            productData.estoque = existing.estoque;
+          } else if (extracted.status_estoque !== 'esgotado') {
+            // Produtos importados de PDF/Excel sem coluna de estoque não devem ficar com estoque = 0 (que marca como esgotado na UI)
+            productData.estoque = null;
+          }
+
           if (existing?.imagem) productData.imagem = existing.imagem;
 
           let result;
           if (existing) {
-            result = await supabase.from('products').update(productData).eq('id', existing.id).select('id, nome, preco_unitario, imagem, sku, barcode');
+            result = await supabase.from('products').update(productData).eq('id', existing.id).select('id, nome, preco_unitario, preco_box, imagem, sku, barcode, category_id, estoque');
           } else {
-            result = await supabase.from('products').insert([productData]).select('id, nome, preco_unitario, imagem, sku, barcode');
+            result = await supabase.from('products').insert([productData]).select('id, nome, preco_unitario, preco_box, imagem, sku, barcode, category_id, estoque');
           }
 
           if (result.error) {
@@ -580,6 +699,8 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
             id: existing?.id || `temp-${Date.now()}-${Math.random()}`,
             ...productData
           };
+
+          if (savedProduct.id) matchedExistingIds.add(savedProduct.id);
 
           const savedSkuClean = savedProduct.sku.toUpperCase().trim();
           productsMap.set(savedSkuClean, savedProduct);
@@ -594,9 +715,14 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
       }
 
       if (catalogType === 'weekly') {
-        const { data: existingProducts } = await supabase.from('products').select('*').eq('company_id', companyId).eq('brand_id', selectedBrandId);
+        const { data: existingProducts } = await fetchAllProductsPaged(companyId, { brandId: selectedBrandId });
         if (existingProducts) {
-          const missing = existingProducts.filter(p => !processedSkus.includes(p.sku.toUpperCase().trim()));
+          const missing = existingProducts.filter(p => {
+            if (matchedExistingIds.has(p.id)) return false;
+            const pSkuClean = p.sku.toUpperCase().trim();
+            const pSkuNoDots = pSkuClean.replace(/\./g, '');
+            return !processedSkus.has(pSkuClean) && !processedSkus.has(pSkuNoDots);
+          });
           if (missing.length > 0) { setMissingProducts(missing); setShowMissingAlert(true); }
         }
       }
@@ -613,7 +739,12 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
 
   const handleInactivateMissing = async (markAsOutOfStock: boolean) => {
     if (!supabase || missingProducts.length === 0) return;
-    if (markAsOutOfStock) await supabase.from('products').update({ status_estoque: 'esgotado' }).in('id', missingProducts.map(p => p.id));
+    if (markAsOutOfStock) {
+      const ids = missingProducts.map(p => p.id);
+      for (let i = 0; i < ids.length; i += 100) {
+        await supabase.from('products').update({ status_estoque: 'esgotado', estoque: 0 }).in('id', ids.slice(i, i + 100));
+      }
+    }
     setStatus({ type: 'success', message: markAsOutOfStock ? `${missingProducts.length} produtos marcados como esgotados.` : 'Estoque mantido inalterado.' });
     setMissingProducts([]); setShowMissingAlert(false);
   };
@@ -651,25 +782,44 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
     setStatus({ type: 'info', message: 'Gerando catálogo PDF...' });
 
     try {
-      // Fetch products and categories
-      let productQuery = supabase!
-        .from('products')
-        .select('*')
-        .in('brand_id', selectedCatalogBrands);
+      // Fetch products (paginado) and categories
+      const fetchCatalogProductsPaged = async () => {
+        const pageSize = 1000;
+        const all: any[] = [];
+        let from = 0;
+        while (true) {
+          let productQuery = supabase!
+            .from('products')
+            .select('*')
+            .in('brand_id', selectedCatalogBrands);
 
-      if (selectedCatalogCategories.length > 0) {
-        productQuery = productQuery.in('category_id', selectedCatalogCategories);
-      }
+          if (selectedCatalogCategories.length > 0) {
+            productQuery = productQuery.in('category_id', selectedCatalogCategories);
+          }
+          if (!includeOutOfStock) {
+            productQuery = productQuery.neq('status_estoque', 'esgotado');
+          }
+          if (!includeLastUnits) {
+            productQuery = productQuery.eq('is_last_units', false);
+          }
 
-      if (!includeOutOfStock) {
-        productQuery = productQuery.neq('status_estoque', 'esgotado');
-      }
-      if (!includeLastUnits) {
-        productQuery = productQuery.eq('is_last_units', false);
-      }
+          const { data, error } = await productQuery
+            .order('brand_id')
+            .order('category_id')
+            .order('nome')
+            .range(from, from + pageSize - 1);
+
+          if (error) return { data: all, error };
+          const batch = data || [];
+          all.push(...batch);
+          if (batch.length < pageSize) break;
+          from += pageSize;
+        }
+        return { data: all, error: null };
+      };
 
       const [productsRes, brandsRes, categoriesRes, companyRes] = await Promise.all([
-        productQuery.order('brand_id').order('category_id').order('nome'),
+        fetchCatalogProductsPaged(),
         supabase!
           .from('brands')
           .select('id, name, logo_url, margin_percentage')
@@ -1259,6 +1409,50 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
 
       {/* Modals */}
       <AnimatePresence>
+        {stockWipeConfirm && (
+          <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+            <motion.div initial={{ opacity: 0, scale: 0.95, y: 10 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 text-center">
+              <div className="w-14 h-14 rounded-xl flex items-center justify-center mx-auto border bg-amber-50 border-amber-100">
+                <AlertTriangle size={32} className="text-amber-500" />
+              </div>
+              <div>
+                <h2 className="text-base font-black text-slate-900">Atenção: Risco de Zerar Estoque</h2>
+                <p className="text-xs text-slate-500 mt-2 leading-relaxed">
+                  O arquivo enviado possui apenas <b>{stockWipeConfirm.fileCount}</b> produtos, o que marcaria <b>{stockWipeConfirm.outOfStockCount}</b> de <b>{stockWipeConfirm.activeCount}</b> produtos ativos como <b>ESGOTADOS</b>.
+                </p>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Se este for um arquivo parcial (ex: filtrado ou paginado no Pluggar), escolha atualizar apenas os itens presentes no arquivo.
+                </p>
+              </div>
+              <div className="flex flex-col gap-2">
+                <button
+                  onClick={stockWipeConfirm.onKeepExisting}
+                  className="w-full py-2.5 rounded-xl text-xs font-black uppercase tracking-wide transition-all bg-primary text-white hover:bg-primary/90 shadow-lg"
+                >
+                  Atualizar Só os {stockWipeConfirm.fileCount} do Arquivo (Recomendado)
+                </button>
+                <button
+                  onClick={stockWipeConfirm.onZeroMissing}
+                  className="w-full py-2.5 rounded-xl text-xs font-black uppercase tracking-wide transition-all bg-rose-50 text-rose-600 hover:bg-rose-100 border border-rose-200"
+                >
+                  Zerar os {stockWipeConfirm.outOfStockCount} Produtos Ausentes
+                </button>
+                <button
+                  onClick={() => {
+                    setStockWipeConfirm(null);
+                    setIsUploading(false);
+                    setStatus({ type: 'warning', message: 'Sincronização cancelada pelo usuário.' });
+                  }}
+                  className="w-full py-2 rounded-xl text-xs font-bold text-slate-500 hover:bg-slate-100 transition-all"
+                >
+                  Cancelar
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+
         {[
           { show: showMissingAlert, icon: <AlertTriangle size={32} className="text-amber-500" />, bg: 'bg-amber-50 border-amber-100', title: 'Produtos Ausentes', desc: `${missingProducts.length} produtos não encontrados neste catálogo.`, actions: [{ label: 'Marcar como Esgotados', onClick: () => handleInactivateMissing(true), primary: true }, { label: 'Manter Inalterado', onClick: () => handleInactivateMissing(false), primary: false }] },
           { show: showResetConfirm, icon: <Trash2 size={32} className="text-rose-500" />, bg: 'bg-rose-50 border-rose-100', title: 'Resetar Catálogo', desc: `Excluir todos os produtos ${selectedBrandId ? 'desta marca' : ''}? Não pode ser desfeito.`, actions: [{ label: isResetting ? 'Excluindo...' : 'Sim, Excluir Tudo', onClick: handleResetCatalog, primary: true }, { label: 'Cancelar', onClick: () => setShowResetConfirm(false), primary: false }] },

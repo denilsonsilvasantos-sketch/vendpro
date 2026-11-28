@@ -30,6 +30,7 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
   const [showUnregisteredAlert, setShowUnregisteredAlert] = useState(false);
   const [outOfStockSkus, setOutOfStockSkus] = useState<{ sku: string, nome: string }[]>([]);
   const [lastUnitsSkus, setLastUnitsSkus] = useState<{ sku: string, nome: string }[]>([]);
+  const [failedUploadItems, setFailedUploadItems] = useState<{ sku: string, nome?: string, reason: string }[]>([]);
   const [showSyncReport, setShowSyncReport] = useState(false);
   const [stockWipeConfirm, setStockWipeConfirm] = useState<{
     fileCount: number;
@@ -407,6 +408,9 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
 
         let updatedCount = 0;
         let updateErrors = 0;
+        const failedItems: { sku: string, nome?: string, reason: string }[] = [];
+        const existingById = new Map(existingProducts.map(p => [p.id, p]));
+
         if (finalUpdates.length > 0) {
           const batchSize = 20;
           for (let i = 0; i < finalUpdates.length; i += batchSize) {
@@ -423,6 +427,12 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
                 const retry = await supabase!.from('products').update(data).eq('id', id);
                 if (retry.error) {
                   updateErrors++;
+                  const refProd = existingById.get(id);
+                  failedItems.push({
+                    sku: refProd?.sku || id,
+                    nome: data.nome || refProd?.nome,
+                    reason: retry.error.message || 'Erro ao atualizar produto',
+                  });
                   console.error('Erro ao atualizar produto:', id, retry.error);
                 } else {
                   updatedCount++;
@@ -451,8 +461,8 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
                 if (!singleErr) {
                   insertedCount++;
                 } else if (singleErr.code === '23505') {
-                  // Conflito de SKU já existente no banco: atualiza em vez de descartar
-                  const { error: fallbackUpdErr } = await supabase!
+                  // Conflito de chave única: tenta atualizar na mesma marca verificando se alguma linha realmente foi atualizada
+                  const { data: updatedRows, error: fallbackUpdErr } = await supabase!
                     .from('products')
                     .update({
                       status_estoque: item.status_estoque,
@@ -466,11 +476,25 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
                     })
                     .eq('company_id', companyId)
                     .eq('brand_id', selectedBrandId)
-                    .eq('sku', item.sku);
-                  if (!fallbackUpdErr) updatedCount++;
-                  else insertErrorCount++;
+                    .eq('sku', item.sku)
+                    .select('id');
+                  if (!fallbackUpdErr && updatedRows && updatedRows.length > 0) {
+                    updatedCount++;
+                  } else {
+                    insertErrorCount++;
+                    failedItems.push({
+                      sku: item.sku,
+                      nome: item.nome,
+                      reason: fallbackUpdErr?.message || 'Conflito de duplicidade no banco (SKU ou código de barras já cadastrado em outra marca)',
+                    });
+                  }
                 } else {
                   insertErrorCount++;
+                  failedItems.push({
+                    sku: item.sku,
+                    nome: item.nome,
+                    reason: singleErr.message || 'Erro ao inserir produto',
+                  });
                   console.error('Erro ao inserir produto:', item.sku, singleErr);
                 }
               }
@@ -478,16 +502,18 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
           }
         }
 
+        setFailedUploadItems(failedItems);
         setUnregisteredSkus(unregistered);
         setOutOfStockSkus(finalOutOfStock);
         setLastUnitsSkus(newLastUnits);
-        if (unregistered.length > 0) setShowUnregisteredAlert(true);
+        if (failedItems.length > 0) setShowSyncReport(true);
+        else if (unregistered.length > 0) setShowUnregisteredAlert(true);
         else setShowSyncReport(true);
 
         setIsUploading(false);
         setUploadedFiles([]);
         const insertedMsg = insertedCount > 0 ? ` ${insertedCount} novos cadastrados (Pendências).` : '';
-        const errMsg = (updateErrors + insertErrorCount) > 0 ? ` (${updateErrors + insertErrorCount} falharam ao salvar).` : '';
+        const errMsg = (updateErrors + insertErrorCount) > 0 ? ` (${updateErrors + insertErrorCount} não subiram — veja detalhes no relatório).` : '';
         setStatus({
           type: (updateErrors + insertErrorCount) > 0 ? 'warning' : 'success',
           message: `Sincronização concluída! ${syncData.length} lidos do arquivo, ${updatedCount} atualizados.${insertedMsg}${errMsg}`
@@ -572,7 +598,10 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
       const processedSkus = new Set<string>();
       const matchedExistingIds = new Set<string>();
       let totalProducts = 0;
+      let savedCount = 0;
       let lowConfidenceCount = 0;
+      const detectedPriceChanges: { sku: string, old: number, new: number }[] = [];
+      const failedItems: { sku: string, nome?: string, reason: string }[] = [];
 
       for (let i = 0; i < uploadedFiles.length; i++) {
         const { file } = uploadedFiles[i];
@@ -604,6 +633,12 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
         }
 
         totalProducts += extractedProducts.length;
+        setStatus({ type: 'info', message: `Salvando ${extractedProducts.length} produtos de ${file.name}...` });
+
+        const updatesQueue: { id: string, data: any }[] = [];
+        const updatesQueueById = new Map<string, number>();
+        const insertsQueue: any[] = [];
+        const insertsQueueBySku = new Map<string, number>();
 
         for (const extracted of extractedProducts) {
           const sku = extracted.sku;
@@ -634,7 +669,7 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
 
           if (existing && catalogType === 'replenishment' && (existing.preco_unitario || 0) !== extracted.preco_unitario) {
             const m = margin > 0 ? (1 + margin / 100) : 1;
-            setPriceChanges(prev => [...prev, { sku: targetSku, old: (existing.preco_unitario || 0) * m, new: extracted.preco_unitario * m }]);
+            detectedPriceChanges.push({ sku: targetSku, old: (existing.preco_unitario || 0) * m, new: extracted.preco_unitario * m });
           }
 
           let categoriaId = extracted.low_confidence ? null : categoriaIdParaArquivo;
@@ -682,35 +717,144 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
 
           if (existing?.imagem) productData.imagem = existing.imagem;
 
-          let result;
-          if (existing) {
-            result = await supabase.from('products').update(productData).eq('id', existing.id).select('id, nome, preco_unitario, preco_box, imagem, sku, barcode, category_id, estoque');
+          if (existing?.id) {
+            const prevIdx = updatesQueueById.get(existing.id);
+            if (prevIdx !== undefined) {
+              updatesQueue[prevIdx] = { id: existing.id, data: productData };
+            } else {
+              updatesQueueById.set(existing.id, updatesQueue.length);
+              updatesQueue.push({ id: existing.id, data: productData });
+            }
           } else {
-            result = await supabase.from('products').insert([productData]).select('id, nome, preco_unitario, preco_box, imagem, sku, barcode, category_id, estoque');
-          }
-
-          if (result.error) {
-            console.error('Erro ao salvar produto:', result.error);
-            throw new Error(`Erro no banco de dados (RLS?): ${result.error.message}`);
-          }
-
-          // Atualiza o estado em memória para evitar erros de restrição de chave única (duplicidade no mesmo arquivo)
-          const savedProduct = result.data?.[0] || {
-            id: existing?.id || `temp-${Date.now()}-${Math.random()}`,
-            ...productData
-          };
-
-          if (savedProduct.id) matchedExistingIds.add(savedProduct.id);
-
-          const savedSkuClean = savedProduct.sku.toUpperCase().trim();
-          productsMap.set(savedSkuClean, savedProduct);
-          const savedSkuNoDots = savedSkuClean.replace(/\./g, '');
-          productsMap.set(savedSkuNoDots, savedProduct);
-
-          if (!existing) {
-            brandProductsList.push(savedProduct);
+            const prevInsIdx = insertsQueueBySku.get(skuUpper);
+            if (prevInsIdx !== undefined) {
+              insertsQueue[prevInsIdx] = productData;
+            } else {
+              insertsQueueBySku.set(skuUpper, insertsQueue.length);
+              insertsQueue.push(productData);
+            }
           }
         }
+
+        const totalOps = Math.max(1, updatesQueue.length + insertsQueue.length);
+        let doneOps = 0;
+        const batchSize = 20;
+
+        // 1. Executa atualizações em lotes de 20 com retry individual (sem abortar os demais itens)
+        for (let b = 0; b < updatesQueue.length; b += batchSize) {
+          const batch = updatesQueue.slice(b, b + batchSize);
+          const results = await Promise.all(
+            batch.map(u =>
+              supabase!
+                .from('products')
+                .update(u.data)
+                .eq('id', u.id)
+                .select('id, nome, preco_unitario, preco_box, imagem, sku, barcode, category_id, estoque')
+            )
+          );
+
+          for (let j = 0; j < results.length; j++) {
+            const res = results[j];
+            const item = batch[j];
+            if (!res.error) {
+              savedCount++;
+              const savedProduct = res.data?.[0] || { id: item.id, ...item.data };
+              const savedSkuClean = savedProduct.sku.toUpperCase().trim();
+              productsMap.set(savedSkuClean, savedProduct);
+              productsMap.set(savedSkuClean.replace(/\./g, ''), savedProduct);
+            } else {
+              const retry = await supabase!
+                .from('products')
+                .update(item.data)
+                .eq('id', item.id)
+                .select('id, nome, preco_unitario, preco_box, imagem, sku, barcode, category_id, estoque');
+              if (!retry.error) {
+                savedCount++;
+                const savedProduct = retry.data?.[0] || { id: item.id, ...item.data };
+                const savedSkuClean = savedProduct.sku.toUpperCase().trim();
+                productsMap.set(savedSkuClean, savedProduct);
+                productsMap.set(savedSkuClean.replace(/\./g, ''), savedProduct);
+              } else {
+                failedItems.push({
+                  sku: item.data.sku,
+                  nome: item.data.nome,
+                  reason: retry.error.message || 'Erro ao atualizar produto',
+                });
+              }
+            }
+          }
+          doneOps += batch.length;
+          setProgress(Math.round(((i + doneOps / totalOps) / uploadedFiles.length) * 100));
+        }
+
+        // 2. Executa inserções em lotes de 20 com fallback item a item (sem abortar os demais itens)
+        for (let b = 0; b < insertsQueue.length; b += batchSize) {
+          const batch = insertsQueue.slice(b, b + batchSize);
+          const { data: insertedRows, error: insertError } = await supabase!
+            .from('products')
+            .insert(batch)
+            .select('id, nome, preco_unitario, preco_box, imagem, sku, barcode, category_id, estoque');
+
+          if (!insertError) {
+            const rows = insertedRows || batch;
+            savedCount += batch.length;
+            for (const savedProduct of rows) {
+              if (savedProduct.id) matchedExistingIds.add(savedProduct.id);
+              const savedSkuClean = savedProduct.sku.toUpperCase().trim();
+              productsMap.set(savedSkuClean, savedProduct);
+              productsMap.set(savedSkuClean.replace(/\./g, ''), savedProduct);
+              brandProductsList.push(savedProduct);
+            }
+          } else {
+            for (const item of batch) {
+              const { data: singleRows, error: singleErr } = await supabase!
+                .from('products')
+                .insert([item])
+                .select('id, nome, preco_unitario, preco_box, imagem, sku, barcode, category_id, estoque');
+
+              if (!singleErr) {
+                savedCount++;
+                const savedProduct = singleRows?.[0] || item;
+                if (savedProduct.id) matchedExistingIds.add(savedProduct.id);
+                const savedSkuClean = savedProduct.sku.toUpperCase().trim();
+                productsMap.set(savedSkuClean, savedProduct);
+                productsMap.set(savedSkuClean.replace(/\./g, ''), savedProduct);
+                brandProductsList.push(savedProduct);
+              } else if (singleErr.code === '23505') {
+                const { data: updatedRows, error: fallbackUpdErr } = await supabase!
+                  .from('products')
+                  .update(item)
+                  .eq('company_id', companyId)
+                  .eq('brand_id', selectedBrandId)
+                  .eq('sku', item.sku)
+                  .select('id, nome, preco_unitario, preco_box, imagem, sku, barcode, category_id, estoque');
+                if (!fallbackUpdErr && updatedRows && updatedRows.length > 0) {
+                  savedCount++;
+                  const savedProduct = updatedRows[0];
+                  if (savedProduct.id) matchedExistingIds.add(savedProduct.id);
+                  const savedSkuClean = savedProduct.sku.toUpperCase().trim();
+                  productsMap.set(savedSkuClean, savedProduct);
+                  productsMap.set(savedSkuClean.replace(/\./g, ''), savedProduct);
+                } else {
+                  failedItems.push({
+                    sku: item.sku,
+                    nome: item.nome,
+                    reason: fallbackUpdErr?.message || 'Conflito de duplicidade no banco (SKU ou código de barras já cadastrado em outra marca)',
+                  });
+                }
+              } else {
+                failedItems.push({
+                  sku: item.sku,
+                  nome: item.nome,
+                  reason: singleErr.message || 'Erro ao inserir produto',
+                });
+              }
+            }
+          }
+          doneOps += batch.length;
+          setProgress(Math.round(((i + doneOps / totalOps) / uploadedFiles.length) * 100));
+        }
+
         setProgress(Math.round(((i + 1) / uploadedFiles.length) * 100));
       }
 
@@ -726,10 +870,23 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
           if (missing.length > 0) { setMissingProducts(missing); setShowMissingAlert(true); }
         }
       }
+
+      setFailedUploadItems(failedItems);
       setIsUploading(false); setUploadedFiles([]);
-      if (priceChanges.length > 0) setShowPriceAlert(true);
+      if (detectedPriceChanges.length > 0) {
+        setPriceChanges(detectedPriceChanges);
+        setShowPriceAlert(true);
+      } else if (failedItems.length > 0) {
+        setShowSyncReport(true);
+      }
       const lowConfMsg = lowConfidenceCount > 0 ? ` ${lowConfidenceCount} produto(s) de PDF foram enviados para Pendências para conferência (nome/preço podem precisar de ajuste).` : '';
-      setStatus({ type: totalProducts === 0 ? 'warning' : 'success', message: totalProducts === 0 ? 'Nenhum produto identificado nos arquivos.' : `Concluído! ${totalProducts} produtos identificados.${lowConfMsg}` });
+      const failedMsg = failedItems.length > 0 ? ` (${failedItems.length} não subiram — veja detalhes no relatório).` : '';
+      setStatus({
+        type: totalProducts === 0 || failedItems.length > 0 ? 'warning' : 'success',
+        message: totalProducts === 0
+          ? 'Nenhum produto identificado nos arquivos.'
+          : `Concluído! ${totalProducts} lidos do arquivo, ${savedCount} salvos.${lowConfMsg}${failedMsg}`
+      });
       if (onRefresh) onRefresh();
     } catch (error: any) {
       setIsUploading(false);
@@ -1501,10 +1658,23 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
                 ))}
                 {showSyncReport && (
                   <div className="space-y-3">
+                    {failedUploadItems.length > 0 && (
+                      <div>
+                        <p className="text-[9px] font-black text-rose-600 uppercase tracking-widest mb-1">Itens que não subiram ({failedUploadItems.length})</p>
+                        <div className="space-y-1">
+                          {failedUploadItems.map((f, i) => (
+                            <div key={i} className="px-3 py-2 bg-rose-50 border border-rose-100 rounded-lg text-[10px]">
+                              <p className="font-black text-rose-800">{f.sku}{f.nome ? ` — ${f.nome}` : ''}</p>
+                              <p className="text-[9px] text-rose-600 mt-0.5">{f.reason}</p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     {outOfStockSkus.length > 0 && <div><p className="text-[9px] font-black text-rose-500 uppercase tracking-widest mb-1">Esgotados ({outOfStockSkus.length})</p>{outOfStockSkus.map((s, i) => <div key={i} className="px-3 py-1.5 bg-rose-50 rounded-lg text-[10px] font-bold text-rose-800">{s.nome}</div>)}</div>}
                     {lastUnitsSkus.length > 0 && <div><p className="text-[9px] font-black text-amber-500 uppercase tracking-widest mb-1">Últimas Unidades ({lastUnitsSkus.length})</p>{lastUnitsSkus.map((s, i) => <div key={i} className="px-3 py-1.5 bg-amber-50 rounded-lg text-[10px] font-bold text-amber-800">{s.nome}</div>)}</div>}
                     {unregisteredSkus.length > 0 && <div><p className="text-[9px] font-black text-slate-400 uppercase tracking-widest mb-1">Cadastrados Automaticamente ({unregisteredSkus.length})</p>{unregisteredSkus.map((s, i) => <div key={i} className="px-3 py-1.5 bg-slate-50 rounded-lg text-[10px] font-bold text-slate-600">{s.sku} — QTD: {s.qtd}</div>)}</div>}
-                    {outOfStockSkus.length === 0 && lastUnitsSkus.length === 0 && unregisteredSkus.length === 0 && <p className="text-xs text-slate-300 text-center py-4">Nenhuma alteração detectada.</p>}
+                    {failedUploadItems.length === 0 && outOfStockSkus.length === 0 && lastUnitsSkus.length === 0 && unregisteredSkus.length === 0 && <p className="text-xs text-slate-300 text-center py-4">Nenhuma alteração detectada.</p>}
                   </div>
                 )}
               </div>
@@ -1514,8 +1684,25 @@ export default function UploadPage({ companyId, onRefresh }: { companyId: string
                   <button onClick={() => { setShowUnregisteredAlert(false); setShowSyncReport(true); }}
                     className="flex-1 py-2 bg-slate-100 text-slate-600 rounded-lg text-xs font-bold hover:bg-slate-200 transition-all">Ver Relatório</button>
                 )}
-                <button onClick={() => { setShowPriceAlert(false); setPriceChanges([]); setShowUnregisteredAlert(false); setShowSyncReport(false); setLastUnitsSkus([]); setOutOfStockSkus([]); setUnregisteredSkus([]); }}
-                  className="flex-1 py-2 bg-primary text-white rounded-lg text-xs font-black hover:bg-primary/90 transition-all">
+                <button
+                  onClick={() => {
+                    if (showPriceAlert && failedUploadItems.length > 0) {
+                      setShowPriceAlert(false);
+                      setPriceChanges([]);
+                      setShowSyncReport(true);
+                      return;
+                    }
+                    setShowPriceAlert(false);
+                    setPriceChanges([]);
+                    setShowUnregisteredAlert(false);
+                    setShowSyncReport(false);
+                    setLastUnitsSkus([]);
+                    setOutOfStockSkus([]);
+                    setUnregisteredSkus([]);
+                    setFailedUploadItems([]);
+                  }}
+                  className="flex-1 py-2 bg-primary text-white rounded-lg text-xs font-black hover:bg-primary/90 transition-all"
+                >
                   {showSyncReport ? 'Fechar' : 'Entendido'}
                 </button>
               </div>
